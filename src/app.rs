@@ -856,6 +856,30 @@ impl ToKhaiApp {
                         xk, nk, warning_skipped
                     ));
                 }
+                WorkerMsg::NewUpload { owner_id, flow, folder_name, count } => {
+                    // Patch 37.63.3: Nhận event upload mới từ backend
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    match self.ui_role {
+                        UiRole::User if is_me => {
+                            // Chính chủ upload → refetch list ngay để UI có folder mới
+                            self.push_log(LogLevel::Success, format!(
+                                "📁 Upload mới nhận: {} ({} file, {})",
+                                folder_name, count, flow
+                            ));
+                            self.sync_user_state_once();
+                        }
+                        UiRole::Worker => {
+                            // Worker thấy upload mới của user X — log + scheduler tự xử lý
+                            // (logic tick đã set next_scan_at=0 nếu đang Sleeping)
+                            self.push_log(LogLevel::Info, format!(
+                                "📨 USER#{} upload {} file '{}' ({})",
+                                owner_id, count, folder_name, flow
+                            ));
+                        }
+                        _ => {} // USER khác hoặc Admin: bỏ qua
+                    }
+                }
                 WorkerMsg::UserNotificationLive(live) => {
                     // Patch 37.63 Phase B: append live notification + show toast + open popup
                     self.push_log(LogLevel::Success, format!(

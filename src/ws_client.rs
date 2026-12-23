@@ -39,6 +39,15 @@ pub struct WsEvent {
     /// Patch 37.63: owner_id của batch (nếu backend gắn). USER tool filter local.
     #[serde(default)]
     pub owner_id: Option<i64>,
+    /// Patch 37.63.3: flow khi event = "new_upload"
+    #[serde(default)]
+    pub flow: Option<String>,
+    /// Patch 37.63.3: folder_name khi event = "new_upload"
+    #[serde(default)]
+    pub folder_name: Option<String>,
+    /// Patch 37.63.3: invoice_ids khi event = "new_upload"
+    #[serde(default)]
+    pub invoice_ids: Option<Vec<i64>>,
 }
 
 /// 1 invoice trong event job_done

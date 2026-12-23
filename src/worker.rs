@@ -268,6 +268,34 @@ fn run_loop(
                     }
                 }
 
+                // Patch 37.63.3: handle new_upload event (backend báo có USER vừa upload).
+                if ev.event == "new_upload" {
+                    let owner_id = ev.owner_id.unwrap_or(0);
+                    let flow = ev.flow.clone().unwrap_or_default();
+                    let folder = ev.folder_name.clone().unwrap_or_default();
+                    let count = ev.invoice_ids.as_ref().map(|v| v.len()).unwrap_or(0);
+                    let _ = msg_tx.send(WorkerMsg::NewUpload {
+                        owner_id, flow: flow.clone(),
+                        folder_name: folder.clone(), count,
+                    });
+                    // WORKER scheduler side-effect: nếu đang Running + Sleeping (chờ mốc 30p)
+                    // → bật sớm lịch scan ngay lần tick tới. Nếu đang job_running → skip.
+                    {
+                        let mut st = SCHEDULER_STATE.lock();
+                        if st.active && !st.job_running && st.next_scan_at_unix > 0 {
+                            st.next_scan_at_unix = 0;  // tick tới sẽ fire
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("📨 Có upload mới ({} file, {}) → sẽ quét ngay lần tick tới", count, flow) });
+                        } else if st.active && st.job_running {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("📨 Có upload mới ({} file, {}) — chờ job hiện tại xong rồi quét", count, flow) });
+                        }
+                        // Idle hoặc không active → NewUpload msg đã bắn, UI tự xử lý log
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
                 match ev.event.as_str() {
                     "job_progress" | "job_done" => {}
                     _ => {

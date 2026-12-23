@@ -461,6 +461,11 @@ pub enum WorkerMsg {
     /// Patch 37.63 Phase B: Nhận WS event dành cho USER đang login
     /// → UI append vào `pending_notifications` + show toast.
     UserNotificationLive(UserNotifLive),
+    /// Patch 37.63.3: Backend báo có USER vừa upload folder mới.
+    /// USER (nếu owner_id = mình) → refetch invoices.
+    /// WORKER → nếu scheduler Running + Sleeping đã bật next_scan_at = 0 → trigger scan;
+    /// Running + job hoặc Idle → chỉ log.
+    NewUpload { owner_id: i64, flow: String, folder_name: String, count: usize },
 }
 
 /// Patch 37.63 Phase B: notification realtime khi USER đang online.

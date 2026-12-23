@@ -126,19 +126,13 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
 fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        // Button Upload folder
+        // Button Upload folder — sau khi upload thành công, backend sẽ broadcast WS
+        // event new_upload → tool tự refetch danh sách (xem WorkerMsg::NewUpload).
+        // Không cần nút Refresh thủ công.
         if ui.button(RichText::new("📁  Upload hồ sơ").size(14.0)
             .color(Color32::from_rgb(90, 180, 110))).clicked()
         {
             app.action_add_folder(FlowType::Export);
-        }
-        // Patch 37.63.2: nút Refresh fetch lại invoice từ server
-        if ui.button(RichText::new("🔄  Refresh").size(14.0)
-            .color(Color32::from_rgb(90, 160, 230)))
-            .on_hover_text("Tải lại danh sách hồ sơ từ server")
-            .clicked()
-        {
-            app.sync_user_state_once();
         }
         ui.separator();
 
