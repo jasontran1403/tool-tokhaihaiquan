@@ -976,18 +976,13 @@ impl ToKhaiApp {
         }
     }
 
-    /// Patch 37.63.15: Polling WORKER sync mỗi 30s (fallback nếu WS miss event).
-    /// Gọi từ update loop mỗi tick — early-return nếu chưa đủ 30s từ lần sync trước.
-    pub fn maybe_poll_worker_sync(&mut self) {
-        if self.ui_role != UiRole::Worker { return; }
-        if self.auth.is_none() { return; }
-        let due = match self.last_worker_sync_at {
-            None => true,
-            Some(t) => t.elapsed().as_secs() >= 30,
-        };
-        if !due { return; }
-        self.sync_worker_state_once();
-    }
+    // Patch 37.63.16: BỎ polling định kỳ. Sync chỉ chạy tại event:
+    //   - new() (startup)
+    //   - sau validate token (startup)
+    //   - sau login thành công
+    //   - khi nhận WS new_upload (USER upload success → broadcast tới WORKER)
+    //   - khi nhận WS invoice_deleted (USER delete success → broadcast tới WORKER)
+    // KHÔNG polling vì tốn request + ngrok quota. Tin vào WS.
 
     /// Patch 37.63.2: USER role — convert server_invoices → InvoiceRow để render chung.
     pub fn user_rows_from_server(&self) -> Vec<InvoiceRow> {
@@ -3798,8 +3793,6 @@ impl eframe::App for ToKhaiApp {
         self.drain_messages();
         // Patch 37.63.12: USER auto-upload trigger (delayed sau drop)
         self.try_user_auto_upload();
-        // Patch 37.63.15: WORKER periodic poll backend list (fallback nếu WS miss)
-        self.maybe_poll_worker_sync();
 
         // Auth gate: nếu chưa đăng nhập → show auth screens, không render main UI
         if self.auth.is_none() {
