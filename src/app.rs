@@ -109,6 +109,12 @@ pub struct ToKhaiApp {
     /// IDs invoice WORKER chọn để force xử lý (bỏ qua scheduler).
     /// CHỈ enable khi scheduler_state = Idle. Khi Running/Sleeping → clear.
     pub selected_worker_force: HashSet<i64>,
+
+    // ─── Patch 37.63.2: USER role — invoice list fetched từ server ───
+    /// Invoices của user (từ `/api/user/invoices`) — USER role render từ đây,
+    /// KHÔNG dùng `rows_all` (local SQLite). Vì USER chạy tool trên máy riêng,
+    /// không phải máy có local DB chứa invoice (những invoice đó ở backend server).
+    pub server_invoices: Vec<crate::api_client::UserInvoiceRow>,
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -307,6 +313,7 @@ impl ToKhaiApp {
             notification_popup_open: false,
             last_user_sync_at: None,
             selected_worker_force: HashSet::new(),
+            server_invoices: Vec::new(),
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -457,7 +464,9 @@ impl ToKhaiApp {
     }
 
     pub fn is_dark(&self) -> bool { self.is_dark }
-    pub fn rows_all_len(&self) -> usize { self.rows_all.len() }
+
+    /// Patch 37.63.2: dùng display_rows → USER lấy từ server, Admin/Worker lấy local.
+    pub fn rows_all_len(&self) -> usize { self.display_rows().len() }
 
     /// Trả (done, warning, error, pending_or_processing)
     pub fn rows_summary(&self) -> (usize, usize, usize, usize) {
@@ -465,7 +474,7 @@ impl ToKhaiApp {
         let mut warn = 0;
         let mut err = 0;
         let mut rest = 0;
-        for r in &self.rows_all {
+        for r in self.display_rows().iter() {
             match r.status {
                 InvoiceStatus::Done => done += 1,
                 InvoiceStatus::Error => err += 1,
@@ -479,8 +488,23 @@ impl ToKhaiApp {
         (done, warn, err, rest)
     }
 
+    /// Patch 37.63.2: Lọc + search trên display_rows (USER=server, Admin/Worker=local).
     pub fn filtered_rows_cloned(&self) -> Vec<InvoiceRow> {
-        self.filtered_rows().into_iter().cloned().collect()
+        let q = self.search_query.trim().to_lowercase();
+        self.display_rows().into_iter().filter(|r| {
+            if !q.is_empty() {
+                let hay = format!("{} {} {}",
+                    r.invoice_no, r.folder_name, r.carrier.as_str()).to_lowercase();
+                if !hay.contains(&q) { return false; }
+            }
+            if let Some(s) = self.filter_status {
+                if r.status != s { return false; }
+            }
+            if let Some(f) = self.filter_flow {
+                if r.flow != f { return false; }
+            }
+            true
+        }).collect()
     }
 
     pub fn active_jobs_is_empty(&self) -> bool { self.active_jobs.is_empty() }
@@ -651,14 +675,13 @@ impl ToKhaiApp {
             }
         }
 
-        // 2) Fetch invoices → log tổng, chi tiết tải trong rows_all (phase sau sẽ merge vào local DB)
+        // 2) Fetch invoices → lưu vào server_invoices (USER UI render từ đây).
         match api.get_my_invoices() {
             Ok(list) => {
                 self.push_log(LogLevel::Info, format!(
-                    "🔄 Đồng bộ: {} hồ sơ trên server", list.len()
+                    "🔄 Đồng bộ: {} hồ sơ từ server", list.len()
                 ));
-                // Phase A: chỉ log. Phase B: merge vào local Db để UI hiện trạng thái realtime
-                // chuẩn (status ecus_processing, done, stt, v.v. từ server).
+                self.server_invoices = list;
             }
             Err(e) => {
                 self.push_log(LogLevel::Warn, format!(
@@ -667,6 +690,38 @@ impl ToKhaiApp {
             }
         }
         self.last_user_sync_at = Some(std::time::Instant::now());
+    }
+
+    /// Patch 37.63.2: USER role — convert server_invoices → InvoiceRow để render chung.
+    pub fn user_rows_from_server(&self) -> Vec<InvoiceRow> {
+        self.server_invoices.iter().map(|s| {
+            InvoiceRow {
+                id: s.id,
+                flow: FlowType::from_str(&s.flow),
+                invoice_no: s.invoice_no.clone(),
+                folder_name: s.folder_name.clone(),
+                carrier: s.carrier.as_deref().map(Carrier::from_str).unwrap_or(Carrier::Unknown),
+                status: InvoiceStatus::from_str(&s.status),
+                split_count: None,
+                current_step: None,
+                progress_pct: None,
+                error_message: s.error_message.clone(),
+                done_at: s.processed_at.clone(),
+                pdf_path: String::new(),
+                has_ai_data: s.has_ai_data,
+                cross_warning: None,
+                so_to_khai: None,
+            }
+        }).collect()
+    }
+
+    /// Patch 37.63.2: Rows để render cho role hiện tại.
+    /// USER → server_invoices; WORKER/ADMIN → local SQLite rows_all.
+    pub fn display_rows(&self) -> Vec<InvoiceRow> {
+        match self.ui_role {
+            UiRole::User => self.user_rows_from_server(),
+            _ => self.rows_all.clone(),
+        }
     }
 
     /// Patch 37.63: user bấm OK trên notification popup → mark-all-read + đóng popup.
@@ -806,6 +861,10 @@ impl ToKhaiApp {
                     self.push_log(LogLevel::Success, format!(
                         "🔔 {} — {}", live.title, live.body
                     ));
+                    // Patch 37.63.2: refetch invoice list để UI user update ngay
+                    if self.ui_role == UiRole::User {
+                        self.sync_user_state_once();
+                    }
                     // Convert UserNotifLive → api_client::UserNotification shape để
                     // append chung vào pending_notifications list (UI render cùng component).
                     let synthesized = crate::api_client::UserNotification {
@@ -3489,6 +3548,66 @@ fn setup_fonts(ctx: &egui::Context) {
             for (name, path) in [
                 ("sym", "C:/Windows/Fonts/seguisym.ttf"),
                 ("emj", "C:/Windows/Fonts/seguiemj.ttf"),
+            ] {
+                if std::path::Path::new(path).exists() {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes));
+                        append_fallback(&mut fonts, name);
+                    }
+                }
+            }
+        }
+        // Patch 37.63.2: Font cho macOS
+        #[cfg(target_os = "macos")]
+        {
+            // Font chính (Vietnamese ok via Unicode support)
+            for sys in [
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/HelveticaNeue.ttc",
+                "/Library/Fonts/Arial.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ] {
+                if std::path::Path::new(sys).exists() {
+                    if let Ok(bytes) = std::fs::read(sys) {
+                        fonts.font_data.insert("sys".into(), egui::FontData::from_owned(bytes));
+                        inject(&mut fonts, "sys");
+                        break;
+                    }
+                }
+            }
+            // Symbol / emoji fallback
+            for (name, path) in [
+                ("sym", "/System/Library/Fonts/Apple Symbols.ttf"),
+                ("emj", "/System/Library/Fonts/Apple Color Emoji.ttc"),
+            ] {
+                if std::path::Path::new(path).exists() {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes));
+                        append_fallback(&mut fonts, name);
+                    }
+                }
+            }
+        }
+        // Patch 37.63.2: Font cho Linux (vd Ubuntu)
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for sys in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            ] {
+                if std::path::Path::new(sys).exists() {
+                    if let Ok(bytes) = std::fs::read(sys) {
+                        fonts.font_data.insert("sys".into(), egui::FontData::from_owned(bytes));
+                        inject(&mut fonts, "sys");
+                        break;
+                    }
+                }
+            }
+            for (name, path) in [
+                ("emj", "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
+                ("sym", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
             ] {
                 if std::path::Path::new(path).exists() {
                     if let Ok(bytes) = std::fs::read(path) {

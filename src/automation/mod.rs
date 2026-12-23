@@ -78,5 +78,17 @@ pub fn run(
     ))
 }
 
+/// Patch 37.63: StubResult có cùng shape cơ bản với EcusResult để worker.rs compile
+/// được trên macOS/Linux (role USER không cần ECUS, chỉ cần UI). Luôn trả None.
 #[cfg(not(windows))]
-pub struct StubResult;
+pub struct StubResult {
+    pub so_to_khai: Option<String>,
+    pub saved_ok: bool,
+}
+
+#[cfg(not(windows))]
+impl Default for StubResult {
+    fn default() -> Self {
+        Self { so_to_khai: None, saved_ok: false }
+    }
+}

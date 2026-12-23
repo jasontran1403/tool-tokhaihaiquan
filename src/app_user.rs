@@ -132,6 +132,14 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         {
             app.action_add_folder(FlowType::Export);
         }
+        // Patch 37.63.2: nút Refresh fetch lại invoice từ server
+        if ui.button(RichText::new("🔄  Refresh").size(14.0)
+            .color(Color32::from_rgb(90, 160, 230)))
+            .on_hover_text("Tải lại danh sách hồ sơ từ server")
+            .clicked()
+        {
+            app.sync_user_state_once();
+        }
         ui.separator();
 
         // ───── Patch 37.63 Phase B: Notification bell với badge ─────
