@@ -62,6 +62,9 @@ pub struct Worker {
     /// Insert khi upload_batch thành công, remove khi job_done hoặc timeout.
     /// UI dùng để gửi cancel khi user bấm Ngưng.
     pub active_batch_ids: Arc<Mutex<HashSet<i64>>>,
+    /// Patch 37.63 Phase B: user_id của user đang login (để WS handler filter event).
+    /// Set khi login xong, None khi logout. Nếu None → WS handler broadcast cho mọi event.
+    pub user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>>,
 }
 
 /// Patch 37.38: Kết quả của cancel action — UI dùng để log chính xác và refresh.
@@ -158,16 +161,20 @@ pub fn spawn() -> Worker {
     let stopped = Arc::new(AtomicBool::new(false));
     // Patch 37.37: Shared set of active Anthropic batch_ids (cho cancel feature)
     let active_batch_ids: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+    // Patch 37.63 Phase B: user_id handle (set khi login)
+    let user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>> =
+        std::sync::Arc::new(std::sync::RwLock::new(None));
 
     let overlay_clone = overlay.clone();
     let token_clone = token_handle.clone();
     let stopped_clone = stopped.clone();
     let active_clone = active_batch_ids.clone();
+    let user_id_clone = user_id_handle.clone();
     thread::Builder::new().name("worker".into())
-        .spawn(move || run_loop(cmd_rx, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone))
+        .spawn(move || run_loop(cmd_rx, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone, user_id_clone))
         .expect("spawn worker");
 
-    Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids }
+    Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids, user_id_handle }
 }
 
 fn run_loop(
@@ -177,6 +184,7 @@ fn run_loop(
     token_handle: std::sync::Arc<std::sync::RwLock<Option<String>>>,
     stopped: Arc<AtomicBool>,
     active_batch_ids: Arc<Mutex<HashSet<i64>>>,
+    user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>>,
 ) {
     let db = match Db::open() {
         Ok(d) => d,
@@ -207,9 +215,59 @@ fn run_loop(
     {
         let msg_tx = msg_tx.clone();
         let hub = ws_hub.clone();
+        let user_id_handle_ws = user_id_handle.clone();
         thread::Builder::new().name("ws-handler".into()).spawn(move || {
             while let Ok(ev) = ws_rx.recv() {
                 tracing::debug!("WS event: {:?}", ev);
+
+                // ───── Patch 37.63 Phase B: filter cho USER role ─────
+                // Nếu tool đang login USER (user_id_handle set) và event có owner_id:
+                //  - owner_id = user_id  → emit UserNotificationLive cho UI
+                //  - owner_id khác       → skip (event của user khác)
+                //  - event không có owner_id → vẫn xử lý bình thường (ADMIN/WORKER)
+                let current_user_id = *user_id_handle_ws.read().unwrap();
+                if let Some(uid) = current_user_id {
+                    // Check event-level owner_id hoặc invoices[].owner_id
+                    let evt_owner = ev.owner_id;
+                    let item_owner = ev.invoices.as_ref().and_then(|invs| {
+                        invs.iter().find_map(|i| i.owner_id)
+                    });
+                    let matched_owner = evt_owner.filter(|&o| o == uid)
+                        .or_else(|| item_owner.filter(|&o| o == uid));
+                    if (evt_owner.is_some() || item_owner.is_some()) && matched_owner.is_none() {
+                        // Event có owner_id nhưng không phải của mình → skip phần emit live
+                        // (vẫn deliver cho hub phòng trường hợp khác dùng)
+                        hub.deliver(ev);
+                        continue;
+                    }
+                    if matched_owner.is_some() && ev.event == "job_done" {
+                        let succ = ev.succeeded.unwrap_or(0);
+                        let err = ev.errored.unwrap_or(0);
+                        let total = ev.total.unwrap_or(0);
+                        let (nt, title, body) = if err == 0 {
+                            ("batch_done".to_string(),
+                             format!("✅ Hoàn tất {} hồ sơ", total),
+                             "AI đã trích xuất xong.".to_string())
+                        } else if succ == 0 {
+                            ("batch_error".to_string(),
+                             format!("❌ Thất bại {} hồ sơ", err),
+                             "Xem chi tiết lỗi trong ứng dụng.".to_string())
+                        } else {
+                            ("batch_warning".to_string(),
+                             format!("⚠ Hoàn tất {}/{}", succ, total),
+                             format!("Có {} lỗi, {} thành công.", err, succ))
+                        };
+                        let _ = msg_tx.send(WorkerMsg::UserNotificationLive(
+                            crate::models::UserNotifLive {
+                                notif_type: nt,
+                                title,
+                                body,
+                                batch_id: ev.batch_id,
+                            }
+                        ));
+                    }
+                }
+
                 match ev.event.as_str() {
                     "job_progress" | "job_done" => {}
                     _ => {

@@ -36,6 +36,9 @@ pub struct WsEvent {
     pub errored: Option<i32>,
     #[serde(default)]
     pub invoices: Option<Vec<WsInvoiceResult>>,
+    /// Patch 37.63: owner_id của batch (nếu backend gắn). USER tool filter local.
+    #[serde(default)]
+    pub owner_id: Option<i64>,
 }
 
 /// 1 invoice trong event job_done
@@ -47,6 +50,9 @@ pub struct WsInvoiceResult {
     pub message: Option<String>,
     #[serde(default)]
     pub data: Option<serde_json::Value>,
+    /// Patch 37.63: owner_id per-item (backend gắn nếu batch có nhiều user mix)
+    #[serde(default)]
+    pub owner_id: Option<i64>,
 }
 
 pub fn spawn_ws_listener(base_url: String, tx: Sender<WsEvent>) {

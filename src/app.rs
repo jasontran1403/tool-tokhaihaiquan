@@ -95,6 +95,15 @@ pub struct ToKhaiApp {
     pub reconcile_state: Option<ReconcileDialog>,
     /// Patch 37.63: last tick để UI gửi SchedulerTick mỗi vài giây.
     last_scheduler_tick: std::time::Instant,
+
+    // ─── Patch 37.63: Notification cho USER role ───
+    /// Danh sách notification chưa đọc (fetched sau login/startup).
+    /// None = chưa fetch lần nào; Some(empty vec) = fetched rồi, không có gì.
+    pub pending_notifications: Option<Vec<crate::api_client::UserNotification>>,
+    /// Popup đang show notification? (user sẽ dismiss = mark-all-read)
+    pub notification_popup_open: bool,
+    /// Instant của lần cuối fetch invoices + notifications (để tránh spam fetch).
+    pub last_user_sync_at: Option<std::time::Instant>,
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -289,9 +298,14 @@ impl ToKhaiApp {
             scheduler_state: WorkerScheduler::Idle,
             reconcile_state: None,
             last_scheduler_tick: std::time::Instant::now(),
+            pending_notifications: None,
+            notification_popup_open: false,
+            last_user_sync_at: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
+        // Patch 37.63: fetch notifications + invoice state 1 lần lúc tool mở lên
+        app.sync_user_state_once();
 
         // Validate saved auth
         if let Some(saved) = app.auth.clone() {
@@ -560,6 +574,75 @@ impl ToKhaiApp {
         self.push_log(LogLevel::Warn, "⏹ Scheduler WORKER: STOP");
     }
 
+    /// Patch 37.63: Fetch state + notifications 1 lần (lúc login hoặc startup).
+    /// Gọi sync trên UI thread — chấp nhận delay ~1s vì chỉ 1 lần.
+    pub fn sync_user_state_once(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        // Patch 37.63 Phase B: cập nhật user_id_handle trong worker để WS filter
+        *self.worker.user_id_handle.write().unwrap() = Some(auth.user.id);
+        // Chỉ fetch cho USER (ADMIN/WORKER dùng flow khác)
+        if self.ui_role != UiRole::User { return; }
+
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("ApiClient init fail: {}", e));
+                return;
+            }
+        };
+        api.set_token(Some(auth.token.clone()));
+
+        // 1) Fetch notifications chưa đọc
+        match api.get_notifications(true) {
+            Ok(resp) => {
+                let unread = resp.unread_count;
+                self.pending_notifications = Some(resp.items);
+                if unread > 0 {
+                    self.notification_popup_open = true;
+                    self.push_log(LogLevel::Info, format!(
+                        "🔔 {} thông báo chưa đọc", unread
+                    ));
+                }
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!(
+                    "Fetch notifications fail: {}", e
+                ));
+            }
+        }
+
+        // 2) Fetch invoices → log tổng, chi tiết tải trong rows_all (phase sau sẽ merge vào local DB)
+        match api.get_my_invoices() {
+            Ok(list) => {
+                self.push_log(LogLevel::Info, format!(
+                    "🔄 Đồng bộ: {} hồ sơ trên server", list.len()
+                ));
+                // Phase A: chỉ log. Phase B: merge vào local Db để UI hiện trạng thái realtime
+                // chuẩn (status ecus_processing, done, stt, v.v. từ server).
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!(
+                    "Fetch invoices fail: {}", e
+                ));
+            }
+        }
+        self.last_user_sync_at = Some(std::time::Instant::now());
+    }
+
+    /// Patch 37.63: user bấm OK trên notification popup → mark-all-read + đóng popup.
+    pub fn dismiss_notification_popup(&mut self) {
+        self.notification_popup_open = false;
+        self.pending_notifications = None;
+        if let Some(auth) = self.auth.clone() {
+            std::thread::spawn(move || {
+                if let Ok(api) = crate::api_client::ApiClient::new() {
+                    api.set_token(Some(auth.token));
+                    let _ = api.mark_all_notifications_read();
+                }
+            });
+        }
+    }
+
     fn drain_messages(&mut self) {
         while let Ok(m) = self.worker.msg_rx.try_recv() {
             match m {
@@ -673,6 +756,32 @@ impl ToKhaiApp {
                         "🔎 Scan: {} XK + {} NK | skip {} WARNING",
                         xk, nk, warning_skipped
                     ));
+                }
+                WorkerMsg::UserNotificationLive(live) => {
+                    // Patch 37.63 Phase B: append live notification + show toast + open popup
+                    self.push_log(LogLevel::Success, format!(
+                        "🔔 {} — {}", live.title, live.body
+                    ));
+                    // Convert UserNotifLive → api_client::UserNotification shape để
+                    // append chung vào pending_notifications list (UI render cùng component).
+                    let synthesized = crate::api_client::UserNotification {
+                        id: -1, // -1 = live event, chưa có ID trong DB
+                        notif_type: live.notif_type.clone(),
+                        title: live.title.clone(),
+                        body: Some(live.body.clone()),
+                        payload_json: live.batch_id.map(|b| format!("{{\"batch_id\":{}}}", b)),
+                        created_at: Some(chrono::Local::now()
+                            .format("%Y-%m-%d %H:%M:%S").to_string()),
+                        read_at: None,
+                    };
+                    if let Some(list) = self.pending_notifications.as_mut() {
+                        list.insert(0, synthesized);
+                    } else {
+                        self.pending_notifications = Some(vec![synthesized]);
+                    }
+                    // Toast góc dưới + mở popup
+                    self.flash(live.title.clone(), egui::Color32::from_rgb(90, 180, 110));
+                    self.notification_popup_open = true;
                 }
                 WorkerMsg::EcusProgress { invoice_no, idx, total, step, step_idx, step_total, step_data } => {
                     if let Some(s) = self.current_session.as_mut() {
@@ -3172,6 +3281,8 @@ impl eframe::App for ToKhaiApp {
                 self.auth = Some(auth_data);
                 // Patch 37.63: update UI role NGAY sau login
                 self.refresh_ui_role_from_auth();
+                // Patch 37.63: fetch notifications + state ngay sau login
+                self.sync_user_state_once();
             }
             return;
         }

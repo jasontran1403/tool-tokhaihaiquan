@@ -57,6 +57,49 @@ pub struct StatusResponse {
     pub message: Option<String>,
 }
 
+// ───── Patch 37.63: Notification + User invoices DTO ─────
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UserNotification {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub notif_type: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub payload_json: Option<String>,
+    pub created_at: Option<String>,
+    pub read_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct NotificationListResponse {
+    pub unread_count: i64,
+    pub items: Vec<UserNotification>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UserInvoiceRow {
+    pub id: i64,
+    pub invoice_no: String,
+    pub flow: String,
+    pub folder_name: String,
+    pub carrier: Option<String>,
+    pub status: String,
+    pub owner_id: Option<i64>,
+    pub has_ai_data: bool,
+    pub error_message: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub processed_at: Option<String>,
+    pub ma_loai_hinh: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UserSummary {
+    pub unread_notifications: i64,
+    pub processing_invoices: i64,
+}
+
 /// Patch 37.32: 1 file trong batch item với role (EXPORT = MAIN; IMPORT = SCI/AWB/NOTICE).
 #[derive(Debug, Clone)]
 pub struct BatchFile {
@@ -394,6 +437,77 @@ impl ApiClient {
         self.http.get(&url).timeout(Duration::from_secs(3)).send()
             .map(|r| r.status().is_success()).unwrap_or(false)
     }
+
+    // ───── Patch 37.63: USER endpoints ─────
+
+    /// Lấy tất cả invoice của user đang đăng nhập (dùng JWT).
+    /// Gọi 1 lần lúc tool mở lên / đăng nhập → sync state vào local DB.
+    pub fn get_my_invoices(&self) -> Result<Vec<UserInvoiceRow>> {
+        let url = format!("{}/api/user/invoices", self.base_url);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<Vec<UserInvoiceRow>> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
+    }
+
+    /// Lấy notifications. Default = chỉ unread.
+    pub fn get_notifications(&self, unread_only: bool) -> Result<NotificationListResponse> {
+        let url = format!("{}/api/user/notifications?unread={}", self.base_url, unread_only);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<NotificationListResponse> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        api.data.ok_or_else(|| anyhow!("Backend không trả data"))
+    }
+
+    /// Mark 1 notification đã đọc.
+    pub fn mark_notification_read(&self, id: i64) -> Result<()> {
+        let url = format!("{}/api/user/notifications/{}/read", self.base_url, id);
+        let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Mark tất cả notification đã đọc (gọi sau khi user xem xong popup).
+    pub fn mark_all_notifications_read(&self) -> Result<()> {
+        let url = format!("{}/api/user/notifications/read-all", self.base_url);
+        let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Tổng quan: unread + processing — dùng cho badge ngắn gọn.
+    pub fn get_summary(&self) -> Result<UserSummary> {
+        let url = format!("{}/api/user/me/summary", self.base_url);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<UserSummary> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        api.data.ok_or_else(|| anyhow!("Backend không trả data"))
+    }
+}
+
+// Patch 37.63: generic ApiResponse wrapper (match backend ApiResponse<T>).
+#[derive(Debug, Deserialize)]
+struct GenericApiResponse<T> {
+    success: bool,
+    message: Option<String>,
+    data: Option<T>,
 }
 
 /// Convert ExtraFile (DB storage) → BatchFile (upload) for IMPORT.

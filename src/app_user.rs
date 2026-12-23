@@ -55,6 +55,73 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     app.ui_view_data(ctx);
     // Modal Đối chiếu (placeholder — phase sau sẽ có logic thật)
     render_reconcile_modal(app, ctx);
+    // Patch 37.63: Popup notifications
+    render_notification_popup(app, ctx);
+}
+
+/// Patch 37.63: Popup hiển thị notifications chưa đọc khi user mở app / login.
+fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    if !app.notification_popup_open { return; }
+    let items = match &app.pending_notifications {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => {
+            app.notification_popup_open = false;
+            return;
+        }
+    };
+
+    let mut dismiss = false;
+    egui::Window::new("🔔 Thông báo mới")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            ui.heading(format!("Bạn có {} thông báo chưa đọc", items.len()));
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 { ui.separator(); }
+                    ui.horizontal(|ui| {
+                        let (icon, color) = match n.notif_type.as_str() {
+                            "batch_done" => ("✅", Color32::from_rgb(90, 180, 110)),
+                            "batch_warning" => ("⚠", Color32::from_rgb(230, 170, 50)),
+                            "batch_error" => ("❌", Color32::from_rgb(220, 90, 90)),
+                            "ecus_done" => ("📋", Color32::from_rgb(90, 160, 230)),
+                            _ => ("🔔", Color32::GRAY),
+                        };
+                        ui.label(RichText::new(icon).size(20.0).color(color));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&n.title).strong().size(14.0));
+                            if let Some(body) = &n.body {
+                                ui.label(RichText::new(body).color(Color32::GRAY).size(12.5));
+                            }
+                            if let Some(ts) = &n.created_at {
+                                ui.label(RichText::new(ts.as_str())
+                                    .color(Color32::GRAY).italics().size(11.0));
+                            }
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new("OK — Đánh dấu đã đọc").size(14.0)
+                            .color(Color32::WHITE).strong())
+                            .fill(Color32::from_rgb(70, 160, 230))
+                            .rounding(6.0))
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+
+    if dismiss {
+        app.dismiss_notification_popup();
+    }
 }
 
 fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
@@ -64,6 +131,35 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             .color(Color32::from_rgb(90, 180, 110))).clicked()
         {
             app.action_add_folder(FlowType::Export);
+        }
+        ui.separator();
+
+        // ───── Patch 37.63 Phase B: Notification bell với badge ─────
+        let unread = app.pending_notifications.as_ref().map(|v| v.len()).unwrap_or(0);
+        let bell_label = if unread > 0 {
+            format!("🔔 {}", unread)
+        } else {
+            "🔔".to_string()
+        };
+        let bell_color = if unread > 0 {
+            Color32::from_rgb(230, 170, 50)
+        } else {
+            Color32::GRAY
+        };
+        if ui.button(RichText::new(bell_label).size(14.0).color(bell_color).strong())
+            .on_hover_text(if unread > 0 {
+                format!("{} thông báo chưa đọc — click để xem", unread)
+            } else {
+                "Không có thông báo mới".to_string()
+            })
+            .clicked()
+        {
+            if unread > 0 {
+                app.notification_popup_open = true;
+            } else {
+                // Rỗng → trigger re-fetch để chắc chắn sync với server
+                app.sync_user_state_once();
+            }
         }
         ui.separator();
 

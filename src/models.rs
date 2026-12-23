@@ -458,6 +458,19 @@ pub enum WorkerMsg {
     SchedulerStateChanged(WorkerScheduler),
     /// Patch 37.63: Worker thông báo đã quét xong + bao nhiêu invoice sẽ xử lý.
     SchedulerScanned { xk: usize, nk: usize, warning_skipped: usize },
+    /// Patch 37.63 Phase B: Nhận WS event dành cho USER đang login
+    /// → UI append vào `pending_notifications` + show toast.
+    UserNotificationLive(UserNotifLive),
+}
+
+/// Patch 37.63 Phase B: notification realtime khi USER đang online.
+/// Khác với UserNotification (REST) — cái này UI dùng để toast + append local list.
+#[derive(Debug, Clone)]
+pub struct UserNotifLive {
+    pub notif_type: String,   // batch_done | batch_warning | batch_error | ecus_done
+    pub title: String,
+    pub body: String,
+    pub batch_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
