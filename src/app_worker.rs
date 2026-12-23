@@ -23,55 +23,151 @@ use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
-// Patch 37.63.6: Side padding chuẩn cho WORKER UI.
+// Patch 37.63.11: Side padding + border chuẩn cho WORKER.
 const SIDE_PAD_W: f32 = 20.0;
+const BTN_H_W: f32 = 30.0;
 
 fn padded_frame_w(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 6.0_f32))
+        .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 8.0_f32))
         .fill(ctx.style().visuals.panel_fill)
 }
 
-pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("worker_header")
-        .frame(padded_frame_w(ctx))
-        .exact_height(46.0_f32)
-        .show(ctx, |ui| { app.ui_header_bar(ui); });
+fn apply_uniform_style_w(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    let border = if visuals.dark_mode {
+        Color32::from_rgb(60, 70, 85)
+    } else {
+        Color32::from_rgb(200, 206, 215)
+    };
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(130, 170, 230));
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(90, 160, 230));
+    ui.spacing_mut().interact_size.y = BTN_H_W;
+    ui.spacing_mut().button_padding = egui::vec2(10.0_f32, 6.0_f32);
+}
 
-    egui::TopBottomPanel::top("worker_control")
+pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    // Patch 37.63.11: Bỏ header "🛃 Tool nhập..." + "Thêm folder" + summary.
+    // Chỉ 1 top panel compact: Theme + User + Logout + Filter + Search.
+    egui::TopBottomPanel::top("worker_topbar")
         .frame(padded_frame_w(ctx))
-        .exact_height(108.0_f32)
-        .show(ctx, |ui| { render_scheduler_card(app, ui); });
+        .exact_height(50.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
+            render_worker_toolbar(app, ui);
+        });
+
+    // Scheduler card compact hơn + sát table hơn
+    egui::TopBottomPanel::top("worker_control")
+        .frame(egui::Frame::default()
+            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 4.0_f32))
+            .fill(ctx.style().visuals.panel_fill))
+        .exact_height(96.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
+            render_scheduler_card(app, ui);
+        });
 
     egui::TopBottomPanel::bottom("worker_status")
         .frame(padded_frame_w(ctx))
-        .exact_height(36.0_f32)
-        .show(ctx, |ui| { app.ui_status_bar(ui); });
+        .exact_height(38.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
+            render_worker_status_bar(app, ui);
+        });
 
     egui::TopBottomPanel::bottom("worker_log")
         .frame(padded_frame_w(ctx))
         .resizable(true)
-        .default_height(180.0_f32).min_height(80.0_f32)
-        .show(ctx, |ui| { app.ui_log(ui); });
+        .default_height(160.0_f32).min_height(90.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
+            app.ui_log(ui);
+        });
 
     egui::CentralPanel::default()
         .frame(egui::Frame::default()
-            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 10.0_f32))
+            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 4.0_f32))
             .fill(ctx.style().visuals.panel_fill))
         .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
             if !app.active_jobs_is_empty() {
                 app.ui_active_card(ui);
-                ui.add_space(6.0_f32);
+                ui.add_space(4.0_f32);
             }
             render_worker_table(app, ui);
         });
 
-    // Reuse popup từ admin (progress/session/not-running/... nếu cần)
     app.ui_job_session_modal(ctx);
     app.ui_ecus_not_running_popup(ctx);
     app.ui_ecus_version_unsupported_popup(ctx);
     app.ui_view_data(ctx);
     app.ui_toast(ctx);
+}
+
+/// Patch 37.63.11: Toolbar WORKER — Logout + User + Theme + Filter + Search
+fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("⚙ WORKER Dashboard")
+            .size(13.5).strong().color(Color32::from_rgb(140, 100, 220)));
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
+                    .min_size(egui::vec2(100.0_f32, BTN_H_W))).clicked()
+            {
+                app.action_logout_public();
+            }
+            if let Some(auth) = &app.auth_clone_ref() {
+                let name = auth.user.full_name.as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&auth.user.username);
+                ui.label(RichText::new(format!("👤 {}", name))
+                    .size(12.5).color(Color32::from_rgb(100, 180, 130)).strong());
+            }
+            ui.separator();
+            // Theme
+            use crate::app::ThemeMode;
+            let override_mode = app.theme_override;
+            let (sun_fill, moon_fill, sys_fill) = match override_mode {
+                ThemeMode::Light => (Color32::from_rgb(230, 170, 60), Color32::TRANSPARENT, Color32::TRANSPARENT),
+                ThemeMode::Dark => (Color32::TRANSPARENT, Color32::from_rgb(130, 130, 200), Color32::TRANSPARENT),
+                ThemeMode::System => (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_rgb(100, 180, 130)),
+            };
+            let size = egui::vec2(32.0_f32, BTN_H_W);
+            if ui.add(egui::Button::new("☀").fill(sun_fill).min_size(size))
+                .on_hover_text("Sáng").clicked() { app.set_theme_public(ThemeMode::Light); }
+            if ui.add(egui::Button::new("🌙").fill(moon_fill).min_size(size))
+                .on_hover_text("Tối").clicked() { app.set_theme_public(ThemeMode::Dark); }
+            if ui.add(egui::Button::new("🖥").fill(sys_fill).min_size(size))
+                .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(ThemeMode::System); }
+            ui.separator();
+            // Filter + Search
+            app.ui_filter_search(ui);
+        });
+    });
+}
+
+/// Patch 37.63.11: Status bar WORKER — stats đúng cho local DB
+fn render_worker_status_bar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        let total = app.rows_all_len();
+        let (done, warning, error, pending) = app.rows_summary();
+        ui.label(RichText::new(format!(
+            "📊 Tổng {}   ✅ {}   ⚠ {}   ❌ {}   ⏳ {}",
+            total, done, warning, error, pending
+        )).size(12.5).color(Color32::from_rgb(160, 175, 200)));
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("ℹ About / Phím tắt").size(11.5))
+                    .min_size(egui::vec2(130.0_f32, BTN_H_W - 4.0_f32))
+                    .rounding(4.0))
+                .on_hover_text("Thông tin + phím tắt").clicked()
+            {
+                app.open_about_public();
+            }
+        });
+    });
 }
 
 /// Thẻ lớn hiển thị state scheduler + button.
@@ -234,23 +330,15 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let is_dark = app.is_dark();
     let scheduler_idle = app.scheduler_state == WorkerScheduler::Idle;
 
-    // Toolbar mini
-    ui.horizontal(|ui| {
-        let (done, warning, error, pending) = app.rows_summary();
-        ui.label(RichText::new(format!(
-            "Tổng: {} | ✅ Done: {} | ⚠ Warning: {} | ❌ Lỗi: {} | ⏳ Chờ: {}",
-            app.rows_all_len(), done, warning, error, pending
-        )).color(Color32::GRAY).size(12.5));
-        if !scheduler_idle {
-            ui.separator();
+    // Patch 37.63.11: BỎ summary line "Tổng: ... Done: ..." (đã có ở footer status bar)
+    // Chỉ hiện hint khi scheduler đang chạy
+    if !scheduler_idle {
+        ui.horizontal(|ui| {
             ui.label(RichText::new("🔒 Scheduler đang chạy — chọn invoice bị tắt")
                 .color(Color32::from_rgb(220, 160, 70)).size(12.0).italics());
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            app.ui_filter_search(ui);
         });
-    });
-    ui.add_space(4.0);
+        ui.add_space(2.0_f32);
+    }
 
     // Checkbox header state (tri-state)
     let eligible_ids: Vec<i64> = filtered.iter()

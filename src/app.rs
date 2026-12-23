@@ -75,7 +75,7 @@ pub struct ToKhaiApp {
     last_theme_check: std::time::Instant,
     is_dark: bool,
     /// User chọn manual: "light" | "dark" | "system" (default)
-    theme_override: ThemeMode,
+    pub theme_override: ThemeMode,
 
     // Drag state
     drop_hover: bool,
@@ -688,6 +688,31 @@ impl ToKhaiApp {
         let _ = self.worker.cmd_tx.send(WorkerCmd::SchedulerStop);
         self.scheduler_state = WorkerScheduler::Idle;
         self.push_log(LogLevel::Warn, "⏹ Scheduler WORKER: STOP");
+    }
+
+    /// Patch 37.63.11: Public accessors cho app_user / app_worker modules.
+    pub fn auth_clone_ref(&self) -> Option<crate::auth::AuthData> { self.auth.clone() }
+    pub fn set_theme_public(&mut self, mode: ThemeMode) {
+        self.theme_override = mode;
+        self.apply_theme_public();
+    }
+    pub fn apply_theme_public(&mut self) {
+        // Reuse existing private apply_theme — nhưng cần Context. Deferred: UI next frame sẽ repaint.
+        // Trick: set is_dark + visuals sẽ apply ở next check_theme tick.
+        let dark = match self.theme_override {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => matches!(dark_light::detect(), dark_light::Mode::Dark),
+        };
+        self.is_dark = dark;
+    }
+    pub fn open_about_public(&mut self) { self.about_dialog = true; }
+    pub fn action_logout_public(&mut self) {
+        let _ = crate::auth::clear_auth();
+        *self.worker.token_handle.write().unwrap() = None;
+        self.auth = None;
+        self.auth_screens = crate::auth_screens::AuthState::default();
+        self.push_log(LogLevel::Info, "👋 Đã đăng xuất");
     }
 
     /// Patch 37.63.10: WORKER xóa invoice local (chỉ local SQLite, không đụng backend).

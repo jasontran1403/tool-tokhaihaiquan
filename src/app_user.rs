@@ -20,46 +20,71 @@ use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
-// Patch 37.63.6: Side padding chuẩn cho tất cả panel (header/toolbar/status/log/central).
+// Patch 37.63.11: Side padding chuẩn + border cho các widget.
 const SIDE_PAD: f32 = 20.0;
+const BTN_HEIGHT: f32 = 30.0;  // Button chuẩn cao 30px cho hài hòa
 
 fn padded_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::default()
-        .inner_margin(egui::Margin::symmetric(SIDE_PAD, 6.0_f32))
+        .inner_margin(egui::Margin::symmetric(SIDE_PAD, 8.0_f32))
         .fill(ctx.style().visuals.panel_fill)
+}
+
+/// Patch 37.63.11: set style cho widget uniform height + border rõ hơn.
+fn apply_uniform_style(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    // Border mềm cho input + button inactive
+    let border = if visuals.dark_mode {
+        Color32::from_rgb(60, 70, 85)
+    } else {
+        Color32::from_rgb(200, 206, 215)
+    };
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(130, 170, 230));
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(90, 160, 230));
+    // Uniform widget height
+    ui.spacing_mut().interact_size.y = BTN_HEIGHT;
+    ui.spacing_mut().button_padding = egui::vec2(10.0_f32, 6.0_f32);
 }
 
 /// Render toàn bộ main window cho role USER.
 pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    // Drag-drop folder (USER chỉ dùng drag-drop để upload — không có nút upload nữa)
+    // Drag-drop folder
     app.handle_dropped_files(ctx);
 
-    egui::TopBottomPanel::top("user_header")
+    // Patch 37.63.11: BỎ header "🛃 Tool nhập..." + "Thêm folder" + summary.
+    // Chỉ 1 top panel compact gộp mọi thứ: Xóa + Filter + Search + Bell + Theme + User + Logout
+    egui::TopBottomPanel::top("user_topbar")
         .frame(padded_frame(ctx))
-        .exact_height(46.0_f32)
-        .show(ctx, |ui| { app.ui_header_bar(ui); });
-
-    egui::TopBottomPanel::top("user_toolbar")
-        .frame(padded_frame(ctx))
-        .exact_height(52.0_f32)
-        .show(ctx, |ui| { render_user_toolbar(app, ui); });
+        .exact_height(50.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style(ui);
+            render_user_toolbar(app, ui);
+        });
 
     egui::TopBottomPanel::bottom("user_status")
         .frame(padded_frame(ctx))
-        .exact_height(36.0_f32)
-        .show(ctx, |ui| { app.ui_status_bar(ui); });
+        .exact_height(38.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style(ui);
+            render_user_status_bar(app, ui);
+        });
 
     egui::TopBottomPanel::bottom("user_log")
         .frame(padded_frame(ctx))
         .resizable(true)
-        .default_height(140.0_f32).min_height(80.0_f32)
-        .show(ctx, |ui| { app.ui_log(ui); });
+        .default_height(150.0_f32).min_height(90.0_f32)
+        .show(ctx, |ui| {
+            apply_uniform_style(ui);
+            app.ui_log(ui);
+        });
 
     egui::CentralPanel::default()
         .frame(egui::Frame::default()
             .inner_margin(egui::Margin::symmetric(SIDE_PAD, 10.0_f32))
             .fill(ctx.style().visuals.panel_fill))
         .show(ctx, |ui| {
+            apply_uniform_style(ui);
             render_user_table(app, ui);
         });
 
@@ -142,11 +167,7 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
 fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("📥 Kéo thả folder vào đây để upload")
-            .color(Color32::from_rgb(130, 170, 230)).size(13.0).italics());
-        ui.separator();
-
-        // Patch 37.63.6: Nút Xóa — enable khi có selection
+        // ── LEFT: Xóa + Bell ──
         let n_del = app.selected_user_delete.len();
         let can_del = n_del > 0;
         ui.add_enabled_ui(can_del, |ui| {
@@ -154,7 +175,8 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                     .size(13.0).color(Color32::WHITE).strong())
                 .fill(if can_del { Color32::from_rgb(220, 90, 90) }
                       else { Color32::from_rgb(100, 100, 110) })
-                .rounding(4.0);
+                .rounding(4.0)
+                .min_size(egui::vec2(100.0_f32, BTN_HEIGHT));
             let r = ui.add(btn);
             if !can_del {
                 r.clone().on_disabled_hover_text("Tick chọn invoice trước");
@@ -162,48 +184,89 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 app.action_user_delete_prompt();
             }
         });
-        ui.separator();
 
-        // ───── Patch 37.63 Phase B: Notification bell với badge ─────
+        // Bell notification
         let unread = app.pending_notifications.as_ref().map(|v| v.len()).unwrap_or(0);
-        let bell_label = if unread > 0 {
-            format!("🔔 {}", unread)
-        } else {
-            "🔔".to_string()
-        };
+        let bell_label = if unread > 0 { format!("🔔 {}", unread) } else { "🔔".to_string() };
         let bell_color = if unread > 0 {
             Color32::from_rgb(230, 170, 50)
         } else {
             Color32::GRAY
         };
-        if ui.button(RichText::new(bell_label).size(14.0).color(bell_color).strong())
+        if ui.add(egui::Button::new(RichText::new(bell_label).size(14.0).color(bell_color).strong())
+                .min_size(egui::vec2(60.0_f32, BTN_HEIGHT)))
             .on_hover_text(if unread > 0 {
-                format!("{} thông báo chưa đọc — click để xem", unread)
+                format!("{} thông báo chưa đọc", unread)
             } else {
                 "Không có thông báo mới".to_string()
             })
             .clicked()
         {
-            if unread > 0 {
-                app.notification_popup_open = true;
-            } else {
-                // Rỗng → trigger re-fetch để chắc chắn sync với server
-                app.sync_user_state_once();
-            }
+            if unread > 0 { app.notification_popup_open = true; }
+            else { app.sync_user_state_once(); }
         }
-        ui.separator();
 
-        // Thông tin tổng số
+        // ── RIGHT (reverse): Logout + User + Theme + Search + Filter ──
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
+                    .min_size(egui::vec2(100.0_f32, BTN_HEIGHT))).clicked()
+            {
+                app.action_logout_public();
+            }
+            // User name
+            if let Some(auth) = &app.auth_clone_ref() {
+                let name = auth.user.full_name.as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&auth.user.username);
+                ui.label(RichText::new(format!("👤 {}", name))
+                    .size(12.5).color(Color32::from_rgb(100, 180, 130)).strong());
+            }
+            ui.separator();
+            // Theme toggles
+            render_theme_toggles(app, ui);
+            ui.separator();
+            // Filter + Search
+            app.ui_filter_search(ui);
+        });
+    });
+}
+
+/// Patch 37.63.11: 3 nút theme nhỏ
+fn render_theme_toggles(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    use crate::app::ThemeMode;
+    let override_mode = app.theme_override;
+    let (sun_fill, moon_fill, sys_fill) = match override_mode {
+        ThemeMode::Light => (Color32::from_rgb(230, 170, 60), Color32::TRANSPARENT, Color32::TRANSPARENT),
+        ThemeMode::Dark => (Color32::TRANSPARENT, Color32::from_rgb(130, 130, 200), Color32::TRANSPARENT),
+        ThemeMode::System => (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_rgb(100, 180, 130)),
+    };
+    let size = egui::vec2(32.0_f32, BTN_HEIGHT);
+    if ui.add(egui::Button::new("☀").fill(sun_fill).min_size(size))
+        .on_hover_text("Sáng").clicked() { app.set_theme_public(ThemeMode::Light); }
+    if ui.add(egui::Button::new("🌙").fill(moon_fill).min_size(size))
+        .on_hover_text("Tối").clicked() { app.set_theme_public(ThemeMode::Dark); }
+    if ui.add(egui::Button::new("🖥").fill(sys_fill).min_size(size))
+        .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(ThemeMode::System); }
+}
+
+/// Patch 37.63.11: Status bar đúng cho USER — dùng display_rows (server) + button About.
+fn render_user_status_bar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
         let total = app.rows_all_len();
         let (done, warning, error, pending) = app.rows_summary();
         ui.label(RichText::new(format!(
-            "Tổng: {} | ✅ Done: {} | ⚠ Warning: {} | ❌ Lỗi: {} | ⏳ Chờ: {}",
+            "📊 Tổng {}   ✅ {}   ⚠ {}   ❌ {}   ⏳ {}",
             total, done, warning, error, pending
-        )).color(Color32::GRAY).size(12.5));
+        )).size(12.5).color(Color32::from_rgb(160, 175, 200)));
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Search + Filter y hệt admin
-            app.ui_filter_search(ui);
+            if ui.add(egui::Button::new(RichText::new("ℹ About / Phím tắt").size(11.5))
+                    .min_size(egui::vec2(130.0_f32, BTN_HEIGHT - 4.0_f32))
+                    .rounding(4.0))
+                .on_hover_text("Thông tin + phím tắt").clicked()
+            {
+                app.open_about_public();
+            }
         });
     });
 }
@@ -214,6 +277,29 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 10.0;
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
+
+    // Patch 37.63.11: Empty state FULLSCREEN centered — thay vì 1 row trong table
+    if filtered.is_empty() && app.rows_all_len() == 0 {
+        let avail = ui.available_size();
+        ui.allocate_ui_with_layout(
+            avail,
+            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0_f32);
+                    ui.label(RichText::new("📥")
+                        .size(72.0).color(Color32::from_rgb(130, 170, 230)));
+                    ui.add_space(16.0_f32);
+                    ui.label(RichText::new("Chưa có hồ sơ nào")
+                        .size(20.0).strong().color(Color32::from_rgb(180, 190, 210)));
+                    ui.add_space(8.0_f32);
+                    ui.label(RichText::new("Kéo thả folder vào cửa sổ để upload")
+                        .size(14.0).color(Color32::GRAY).italics());
+                });
+            }
+        );
+        return;
+    }
 
     // Patch 37.63.6: Table không resize, full width, có cột checkbox trước "Dạng".
     // Tri-state header checkbox: all / partial / none.
@@ -316,13 +402,14 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                     });
                 });
             }
+            // Patch 37.63.11: empty filter (nhưng DB có invoice) → hiện hint trong table
             if filtered.is_empty() {
                 body.row(40.0_f32, |mut tr| {
                     tr.col(|_ui| {});
+                    tr.col(|_ui| {});
                     tr.col(|ui| {
-                        ui.label(RichText::new(
-                            "📥 Chưa có hồ sơ nào — kéo thả folder vào cửa sổ để upload"
-                        ).color(Color32::GRAY).italics());
+                        ui.label(RichText::new("Không có kết quả phù hợp filter/search")
+                            .color(Color32::GRAY).italics());
                     });
                 });
             }
