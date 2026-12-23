@@ -63,8 +63,11 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         });
 
     egui::TopBottomPanel::bottom("user_status")
-        .frame(padded_frame(ctx))
-        .exact_height(38.0_f32)
+        .frame(egui::Frame::default()
+            .inner_margin(egui::Margin { left: SIDE_PAD, right: SIDE_PAD,
+                                         top: 6.0_f32, bottom: 10.0_f32 })
+            .fill(ctx.style().visuals.panel_fill))
+        .exact_height(44.0_f32)
         .show(ctx, |ui| {
             apply_uniform_style(ui);
             render_user_status_bar(app, ui);
@@ -241,12 +244,13 @@ fn render_theme_toggles(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         ThemeMode::System => (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_rgb(100, 180, 130)),
     };
     let size = egui::vec2(32.0_f32, BTN_HEIGHT);
+    let ctx = ui.ctx().clone();
     if ui.add(egui::Button::new("☀").fill(sun_fill).min_size(size))
-        .on_hover_text("Sáng").clicked() { app.set_theme_public(ThemeMode::Light); }
+        .on_hover_text("Sáng").clicked() { app.set_theme_public(&ctx, ThemeMode::Light); }
     if ui.add(egui::Button::new("🌙").fill(moon_fill).min_size(size))
-        .on_hover_text("Tối").clicked() { app.set_theme_public(ThemeMode::Dark); }
+        .on_hover_text("Tối").clicked() { app.set_theme_public(&ctx, ThemeMode::Dark); }
     if ui.add(egui::Button::new("🖥").fill(sys_fill).min_size(size))
-        .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(ThemeMode::System); }
+        .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(&ctx, ThemeMode::System); }
 }
 
 /// Patch 37.63.11: Status bar đúng cho USER — dùng display_rows (server) + button About.

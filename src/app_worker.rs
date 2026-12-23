@@ -70,8 +70,11 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         });
 
     egui::TopBottomPanel::bottom("worker_status")
-        .frame(padded_frame_w(ctx))
-        .exact_height(38.0_f32)
+        .frame(egui::Frame::default()
+            .inner_margin(egui::Margin { left: SIDE_PAD_W, right: SIDE_PAD_W,
+                                         top: 6.0_f32, bottom: 10.0_f32 })
+            .fill(ctx.style().visuals.panel_fill))
+        .exact_height(44.0_f32)
         .show(ctx, |ui| {
             apply_uniform_style_w(ui);
             render_worker_status_bar(app, ui);
@@ -135,12 +138,13 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 ThemeMode::System => (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_rgb(100, 180, 130)),
             };
             let size = egui::vec2(32.0_f32, BTN_H_W);
+            let ctx = ui.ctx().clone();
             if ui.add(egui::Button::new("☀").fill(sun_fill).min_size(size))
-                .on_hover_text("Sáng").clicked() { app.set_theme_public(ThemeMode::Light); }
+                .on_hover_text("Sáng").clicked() { app.set_theme_public(&ctx, ThemeMode::Light); }
             if ui.add(egui::Button::new("🌙").fill(moon_fill).min_size(size))
-                .on_hover_text("Tối").clicked() { app.set_theme_public(ThemeMode::Dark); }
+                .on_hover_text("Tối").clicked() { app.set_theme_public(&ctx, ThemeMode::Dark); }
             if ui.add(egui::Button::new("🖥").fill(sys_fill).min_size(size))
-                .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(ThemeMode::System); }
+                .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(&ctx, ThemeMode::System); }
             ui.separator();
             // Filter + Search
             app.ui_filter_search(ui);

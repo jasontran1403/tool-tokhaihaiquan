@@ -116,6 +116,9 @@ pub struct ToKhaiApp {
     /// không phải máy có local DB chứa invoice (những invoice đó ở backend server).
     pub server_invoices: Vec<crate::api_client::UserInvoiceRow>,
 
+    // ─── Patch 37.63.12: USER auto-upload sau drop ───
+    pub pending_user_auto_upload: Option<std::time::Instant>,
+
     // ─── Patch 37.63.6: USER delete selection + shift-click anchor ───
     /// IDs invoice USER tick chọn để xóa.
     pub selected_user_delete: HashSet<i64>,
@@ -325,6 +328,7 @@ impl ToKhaiApp {
             selected_user_delete: HashSet::new(),
             user_last_click_idx: None,
             pending_user_delete: None,
+            pending_user_auto_upload: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -692,19 +696,18 @@ impl ToKhaiApp {
 
     /// Patch 37.63.11: Public accessors cho app_user / app_worker modules.
     pub fn auth_clone_ref(&self) -> Option<crate::auth::AuthData> { self.auth.clone() }
-    pub fn set_theme_public(&mut self, mode: ThemeMode) {
+
+    /// Patch 37.63.12: Set theme + APPLY visuals NGAY (trước đây chỉ set is_dark → bug
+    /// panel không đổi màu vì ctx.visuals vẫn giữ cũ).
+    pub fn set_theme_public(&mut self, ctx: &egui::Context, mode: ThemeMode) {
         self.theme_override = mode;
-        self.apply_theme_public();
-    }
-    pub fn apply_theme_public(&mut self) {
-        // Reuse existing private apply_theme — nhưng cần Context. Deferred: UI next frame sẽ repaint.
-        // Trick: set is_dark + visuals sẽ apply ở next check_theme tick.
-        let dark = match self.theme_override {
+        let dark = match mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => matches!(dark_light::detect(), dark_light::Mode::Dark),
         };
         self.is_dark = dark;
+        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
     }
     pub fn open_about_public(&mut self) { self.about_dialog = true; }
     pub fn action_logout_public(&mut self) {
@@ -848,13 +851,12 @@ impl ToKhaiApp {
         }).collect()
     }
 
-    /// Patch 37.63.2: Rows để render cho role hiện tại.
-    /// USER → server_invoices; WORKER/ADMIN → local SQLite rows_all.
+    /// Patch 37.63.12: USER cũng render từ LOCAL rows_all (như WORKER/ADMIN) — không
+    /// còn chỉ dùng server_invoices. Lý do: USER drop → local SQLite add ngay, UI
+    /// hiện liền. Status từ server sẽ merge vào local qua sync_user_state_once
+    /// (upsert_from_server) khi WS event tới.
     pub fn display_rows(&self) -> Vec<InvoiceRow> {
-        match self.ui_role {
-            UiRole::User => self.user_rows_from_server(),
-            _ => self.rows_all.clone(),
-        }
+        self.rows_all.clone()
     }
 
     /// Patch 37.63: user bấm OK trên notification popup → mark-all-read + đóng popup.
@@ -1177,6 +1179,31 @@ impl ToKhaiApp {
         let _ = self.worker.cmd_tx.send(WorkerCmd::AddFolders(flow, folders, overwrite));
         self.flash(format!("Đã thêm {} invoice vào {}", n, flow.label_vi()),
                    Color32::from_rgb(90, 180, 110));
+        // Patch 37.63.12: USER role → auto upload lên backend ngay sau khi add local.
+        // Sau 300ms để AddFolders handler kịp insert DB, lấy IDs mới nhất gửi Process.
+        if self.ui_role == UiRole::User {
+            self.pending_user_auto_upload = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Patch 37.63.12: Chạy auto-upload cho USER sau khi add folder.
+    /// Được gọi từ drain_messages định kỳ — delay 500ms để DB insert xong rồi mới upload.
+    pub fn try_user_auto_upload(&mut self) {
+        let Some(started) = self.pending_user_auto_upload else { return; };
+        if started.elapsed().as_millis() < 500 { return; }
+        self.pending_user_auto_upload = None;
+        // Lấy tất cả invoice status=Uploaded của mình (chưa upload backend)
+        let ids: Vec<i64> = self.rows_all.iter()
+            .filter(|r| r.status == InvoiceStatus::Uploaded)
+            .map(|r| r.id).collect();
+        if ids.is_empty() { return; }
+        self.push_log(LogLevel::Info, format!(
+            "☁ USER auto-upload {} invoice lên backend...", ids.len()
+        ));
+        // force=false, skip_ecus=true (USER không chạy ECUS — WORKER sẽ làm sau)
+        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
+            ids, false, true, EcusStartStep::Full,
+        ));
     }
 
     fn action_process(&mut self, force: bool) {
@@ -3578,6 +3605,8 @@ impl eframe::App for ToKhaiApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
         self.check_theme(ctx);
         self.drain_messages();
+        // Patch 37.63.12: USER auto-upload trigger (delayed sau drop)
+        self.try_user_auto_upload();
 
         // Auth gate: nếu chưa đăng nhập → show auth screens, không render main UI
         if self.auth.is_none() {
