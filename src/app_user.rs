@@ -101,6 +101,55 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     render_notification_popup(app, ctx);
     // Patch 37.63.6: Popup confirm xóa invoice
     render_delete_confirm_popup(app, ctx);
+    // Patch 37.63.15: Popup lớn khi xóa bị chặn vì invoice đang xử lý
+    render_processing_blocked_popup(app, ctx);
+}
+
+/// Patch 37.63.15: Popup lớn (modal center) hiện khi delete bị backend chặn vì invoice
+/// đang trong trạng thái processing (queued / ai_processing / ecus_processing).
+/// Liệt kê các invoice_no bị chặn, user bấm "Đã hiểu" để đóng + thử lại sau khi xong.
+fn render_processing_blocked_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    let Some(nos) = app.processing_blocked_popup.clone() else { return; };
+    if nos.is_empty() {
+        app.processing_blocked_popup = None;
+        return;
+    }
+    let mut dismiss = false;
+    egui::Window::new("⚠ Không thể xóa invoice đang xử lý")
+        .collapsible(false).resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        .default_width(520.0_f32)
+        .show(ctx, |ui| {
+            ui.add_space(6.0_f32);
+            ui.label(RichText::new(format!(
+                "Có {} invoice đang được WORKER xử lý — không thể xóa lúc này:",
+                nos.len()
+            )).size(14.0).strong().color(Color32::from_rgb(220, 150, 60)));
+            ui.add_space(8.0_f32);
+            egui::ScrollArea::vertical().max_height(260.0_f32).show(ui, |ui| {
+                for no in &nos {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("•").color(Color32::from_rgb(220, 150, 60)));
+                        ui.label(RichText::new(no).monospace().size(13.0));
+                    });
+                }
+            });
+            ui.add_space(10.0_f32);
+            ui.label(RichText::new(
+                "Hãy chờ WORKER xử lý xong (trạng thái chuyển thành ✅ Done hoặc ❌ Error) \
+                 rồi thử xóa lại."
+            ).color(Color32::from_rgb(140, 140, 150)).size(12.5));
+            ui.add_space(14.0_f32);
+            ui.horizontal(|ui| {
+                ui.add_space(ui.available_width() - 120.0_f32);
+                if ui.add(egui::Button::new(RichText::new("✓ Đã hiểu").size(13.5)
+                        .color(Color32::WHITE).strong())
+                    .fill(Color32::from_rgb(90, 120, 200)).rounding(4.0_f32))
+                    .clicked() { dismiss = true; }
+            });
+            ui.add_space(4.0_f32);
+        });
+    if dismiss { app.processing_blocked_popup = None; }
 }
 
 /// Patch 37.63: Popup hiển thị notifications chưa đọc khi user mở app / login.

@@ -126,6 +126,15 @@ pub struct ToKhaiApp {
     pub user_last_click_idx: Option<usize>,
     /// Popup confirm xóa — chứa snapshot IDs lúc user bấm nút Xóa.
     pub pending_user_delete: Option<Vec<i64>>,
+
+    // ─── Patch 37.63.15: POPUP khi xóa bị chặn vì invoice đang xử lý ───
+    /// Danh sách invoice_no bị backend từ chối xóa vì đang processing.
+    /// Hiển thị modal lớn — user biết chờ xong rồi thử lại.
+    pub processing_blocked_popup: Option<Vec<String>>,
+
+    // ─── Patch 37.63.15: WORKER periodic poll ───
+    /// Instant lần cuối sync_worker_state_once chạy (dùng để poll mỗi 30s).
+    pub last_worker_sync_at: Option<std::time::Instant>,
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -329,6 +338,8 @@ impl ToKhaiApp {
             user_last_click_idx: None,
             pending_user_delete: None,
             pending_user_auto_upload: None,
+            processing_blocked_popup: None,
+            last_worker_sync_at: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -396,6 +407,15 @@ impl ToKhaiApp {
                         app.auth = None;
                     }
                 }
+            }
+            // Patch 37.63.15: SAU KHI token validate OK (hoặc fail → clear) → nếu còn auth,
+            // chạy sync lại vì sync chạy trước (ở new ctor) có thể fail do token chưa đẩy
+            // vào ApiClient đúng lúc, hoặc endpoint chưa sẵn sàng. Lặp lần nữa an toàn.
+            if app.auth.is_some() {
+                app.push_log(LogLevel::Info,
+                    "🔄 Khởi động lại sync từ backend (sau validate token)");
+                app.sync_user_state_once();
+                app.sync_worker_state_once();
             }
         }
 
@@ -700,10 +720,8 @@ impl ToKhaiApp {
                         res.processing_blocked,
                         res.processing_invoice_nos.join(", ")
                     ));
-                    self.flash(format!(
-                        "Đã xóa {}. Còn {} invoice đang xử lý",
-                        res.deleted, res.processing_blocked),
-                        Color32::from_rgb(220, 160, 70));
+                    // Patch 37.63.15: MỞ POPUP LỚN liệt kê invoice bị chặn — user chờ xong rồi thử lại.
+                    self.processing_blocked_popup = Some(res.processing_invoice_nos.clone());
                 } else {
                     self.flash(format!("Đã xóa {} invoice",
                         res.deleted + res.not_found_invoice_nos.len()),
@@ -895,14 +913,29 @@ impl ToKhaiApp {
         self.last_user_sync_at = Some(std::time::Instant::now());
     }
 
-    /// Patch 37.63.13: WORKER fetch all backend invoices → upsert local SQLite.
-    /// Gọi: sau login (nếu role=WORKER) + mỗi khi nhận WS NewUpload event.
+    /// Patch 37.63.13 → 37.63.15: WORKER fetch all backend invoices → upsert local SQLite.
+    ///
+    /// Gọi tại:
+    ///   - Sau login (nếu role=WORKER)
+    ///   - Startup khi restore session (sau khi token được validate OK)
+    ///   - Mỗi khi nhận WS NewUpload event
+    ///   - Polling mỗi 30s (fallback nếu WS miss)
+    ///
+    /// LOUD LOGGING: log mọi attempt + lý do skip để debug (Patch 37.63.15).
     pub fn sync_worker_state_once(&mut self) {
-        if self.ui_role != UiRole::Worker { return; }
-        let Some(auth) = self.auth.clone() else { return; };
+        self.last_worker_sync_at = Some(std::time::Instant::now());
+        if self.ui_role != UiRole::Worker {
+            tracing::debug!("sync_worker_state_once: skip (role={:?})", self.ui_role);
+            return;
+        }
+        let Some(auth) = self.auth.clone() else {
+            self.push_log(LogLevel::Warn,
+                "⚠ WORKER sync skip: chưa đăng nhập (auth=None)");
+            return;
+        };
         let api = match crate::api_client::ApiClient::new() {
             Ok(a) => a, Err(e) => {
-                self.push_log(LogLevel::Warn, format!("ApiClient init fail: {}", e));
+                self.push_log(LogLevel::Error, format!("WORKER sync: ApiClient init fail: {}", e));
                 return;
             }
         };
@@ -922,23 +955,38 @@ impl ToKhaiApp {
                     }
                 }
                 if inserted > 0 || updated > 0 {
-                    self.push_log(LogLevel::Info, format!(
-                        "🔄 WORKER sync từ backend: +{} mới, {} cập nhật (tổng {} invoice)",
+                    self.push_log(LogLevel::Success, format!(
+                        "🔄 WORKER sync từ backend: +{} mới, {} cập nhật (tổng {} invoice trên server)",
                         inserted, updated, list.len()
                     ));
                     self.reload_rows();
                 } else if list.is_empty() {
-                    tracing::debug!("worker sync: backend 0 invoice");
+                    // Patch 37.63.15: luôn log để user biết sync CHẠY mà backend trống
+                    self.push_log(LogLevel::Info,
+                        "🔄 WORKER sync: backend chưa có invoice nào");
                 } else {
-                    tracing::debug!("worker sync: không có thay đổi");
+                    tracing::debug!("worker sync: {} invoice, không có thay đổi", list.len());
                 }
             }
             Err(e) => {
-                self.push_log(LogLevel::Warn, format!(
-                    "Fetch worker invoices fail: {}", e
+                self.push_log(LogLevel::Error, format!(
+                    "❌ WORKER sync fail: {} (backend endpoint /api/worker/invoices/all)", e
                 ));
             }
         }
+    }
+
+    /// Patch 37.63.15: Polling WORKER sync mỗi 30s (fallback nếu WS miss event).
+    /// Gọi từ update loop mỗi tick — early-return nếu chưa đủ 30s từ lần sync trước.
+    pub fn maybe_poll_worker_sync(&mut self) {
+        if self.ui_role != UiRole::Worker { return; }
+        if self.auth.is_none() { return; }
+        let due = match self.last_worker_sync_at {
+            None => true,
+            Some(t) => t.elapsed().as_secs() >= 30,
+        };
+        if !due { return; }
+        self.sync_worker_state_once();
     }
 
     /// Patch 37.63.2: USER role — convert server_invoices → InvoiceRow để render chung.
@@ -3750,6 +3798,8 @@ impl eframe::App for ToKhaiApp {
         self.drain_messages();
         // Patch 37.63.12: USER auto-upload trigger (delayed sau drop)
         self.try_user_auto_upload();
+        // Patch 37.63.15: WORKER periodic poll backend list (fallback nếu WS miss)
+        self.maybe_poll_worker_sync();
 
         // Auth gate: nếu chưa đăng nhập → show auth screens, không render main UI
         if self.auth.is_none() {
