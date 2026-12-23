@@ -113,6 +113,26 @@ pub struct DeleteBatchResult {
     pub failed_ids: Vec<i64>,
 }
 
+/// Patch 37.63.14: Response từ `/api/user/invoices/delete-batch` khi gọi bằng invoice_nos.
+///   - `deleted_invoice_nos`: xóa thành công ở backend → client xóa local tương ứng.
+///   - `not_found_invoice_nos`: backend không có (local-only, chưa upload success) → client
+///     CŨNG xóa local (coi như sạch).
+///   - `processing_invoice_nos`: backend chặn vì đang xử lý (ai_processing/ecus_processing)
+///     → client GIỮ local, báo user chờ xử lý xong.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct DeleteByNoResult {
+    pub deleted: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub processing_blocked: usize,
+    #[serde(default)]
+    pub deleted_invoice_nos: Vec<String>,
+    #[serde(default)]
+    pub not_found_invoice_nos: Vec<String>,
+    #[serde(default)]
+    pub processing_invoice_nos: Vec<String>,
+}
+
 /// Patch 37.32: 1 file trong batch item với role (EXPORT = MAIN; IMPORT = SCI/AWB/NOTICE).
 #[derive(Debug, Clone)]
 pub struct BatchFile {
@@ -526,6 +546,24 @@ impl ApiClient {
         if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
         let d = api.data.ok_or_else(|| anyhow!("Backend không trả data"))?;
         Ok((d.deleted, d.skipped))
+    }
+
+    /// Patch 37.63.14: Xóa batch bằng invoice_nos (chuỗi). Dùng thay cho `delete_my_invoices_batch`
+    /// vì ID local SQLite của tool USER ≠ ID backend — nên không thể dùng ID. invoice_no là KEY
+    /// chung (local lưu tentative_invoice_no, backend lưu invoice_no — same value).
+    ///
+    /// Trả về cả danh sách invoice_no đã xóa + danh sách backend không tìm thấy
+    /// (local-only, chưa upload success) — client dùng cả hai list để xóa local.
+    pub fn delete_my_invoices_by_no(&self, invoice_nos: &[String]) -> Result<DeleteByNoResult> {
+        let url = format!("{}/api/user/invoices/delete-batch", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<DeleteByNoResult> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
     }
 
     /// Patch 37.63.13: WORKER fetch tất cả invoice trên backend (cross-user) để sync local.

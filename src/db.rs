@@ -410,6 +410,24 @@ impl Db {
         Ok(n)
     }
 
+    /// Patch 37.63.14: Xóa local invoice theo `invoice_no` (match với backend sau delete response).
+    /// Dùng khi server xóa xong trả về list invoice_no đã xóa → client đồng bộ local.
+    pub fn delete_by_invoice_nos(&mut self, nos: &[String]) -> Result<usize> {
+        if nos.is_empty() { return Ok(0); }
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for no in nos {
+            // Xóa run_log của mọi invoice khớp invoice_no (có thể >1 nếu bị dup, tuy hiếm)
+            tx.execute(
+                "DELETE FROM run_log WHERE invoice_id IN (SELECT id FROM invoices WHERE invoice_no = ?1)",
+                params![no],
+            )?;
+            n += tx.execute("DELETE FROM invoices WHERE invoice_no = ?1", params![no])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn mark_orphans_as_ready(&self) -> Result<usize> {
         let a = self.conn.execute(
             "UPDATE invoices SET status='ready', current_step=NULL, error_message=NULL

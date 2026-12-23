@@ -336,6 +336,15 @@ impl ToKhaiApp {
         app.sync_user_state_once();
         // Patch 37.63.13: nếu role WORKER → sync từ backend luôn
         app.sync_worker_state_once();
+        // Patch 37.63.14: nếu role USER + local có invoice Uploaded (chưa upload server)
+        // → kick auto-upload lần nữa (có thể lần trước tool crash hoặc mất mạng).
+        if matches!(app.ui_role, UiRole::User)
+            && app.rows_all.iter().any(|r| r.status == InvoiceStatus::Uploaded)
+        {
+            app.pending_user_auto_upload = Some(std::time::Instant::now());
+            app.push_log(LogLevel::Info,
+                "🔁 Phát hiện invoice chưa đồng bộ server — sẽ tự upload lại");
+        }
 
         // Validate saved auth
         if let Some(saved) = app.auth.clone() {
@@ -624,11 +633,42 @@ impl ToKhaiApp {
         self.pending_user_delete = Some(ids);
     }
 
-    /// Patch 37.63.6: User confirm → thực sự xóa qua backend.
+    /// Patch 37.63.14: User confirm → xóa qua backend bằng invoice_no.
+    ///
+    /// Flow:
+    ///   1) Map selected IDs (local hoặc server) → invoice_no qua display_rows (merged list)
+    ///   2) Gửi invoice_nos lên backend: xóa cả DB + folder storage trên server
+    ///   3) Backend trả về:
+    ///       - deleted_invoice_nos: xóa thành công → client xóa local
+    ///       - not_found_invoice_nos: backend không có (local-only, chưa upload success)
+    ///         → client CŨNG xóa local (coi như sạch)
+    ///       - processing_invoice_nos: backend chặn → client GIỮ local, báo user chờ
+    ///   4) Reload local rows + sync_user_state_once để refetch server list
+    ///
+    /// **KHÔNG đụng vào folder gốc trên máy USER**: file user drop vẫn nằm nguyên trên
+    /// Desktop. Chỉ xóa:
+    ///   - DB local (Mac SQLite)
+    ///   - DB backend (EcusInvoiceEntity) + storage folder (server upload dir)
     pub fn action_user_delete_confirmed(&mut self) {
         let Some(ids) = self.pending_user_delete.take() else { return; };
         let Some(auth) = self.auth.clone() else { return; };
-        let n = ids.len();
+        if ids.is_empty() { return; }
+
+        // Map ID → invoice_no qua display_rows (có thể là server row hoặc local row)
+        let rows = self.display_rows();
+        let selected_set: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let invoice_nos: Vec<String> = rows.iter()
+            .filter(|r| selected_set.contains(&r.id))
+            .map(|r| r.invoice_no.clone())
+            .filter(|s| !s.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter().collect();
+
+        if invoice_nos.is_empty() {
+            self.push_log(LogLevel::Warn, "⚠ Không map được invoice_no từ selection — bỏ qua");
+            return;
+        }
+
         let api = match crate::api_client::ApiClient::new() {
             Ok(a) => a,
             Err(e) => {
@@ -637,16 +677,43 @@ impl ToKhaiApp {
             }
         };
         api.set_token(Some(auth.token));
-        match api.delete_my_invoices_batch(&ids) {
-            Ok((deleted, skipped)) => {
+
+        match api.delete_my_invoices_by_no(&invoice_nos) {
+            Ok(res) => {
+                // Xóa local: cả cái backend xóa + cái backend not_found (local-only)
+                let mut to_delete_local: Vec<String> = Vec::new();
+                to_delete_local.extend(res.deleted_invoice_nos.iter().cloned());
+                to_delete_local.extend(res.not_found_invoice_nos.iter().cloned());
+                let n_local = if !to_delete_local.is_empty() {
+                    self.db.delete_by_invoice_nos(&to_delete_local).unwrap_or(0)
+                } else { 0 };
+
                 self.push_log(LogLevel::Success, format!(
-                    "🗑 Xóa xong: {} thành công, {} bỏ qua", deleted, skipped
+                    "🗑 Server: xóa {} ∙ không có {} ∙ chặn {} | Local xóa {} rows",
+                    res.deleted, res.not_found_invoice_nos.len(),
+                    res.processing_blocked, n_local
                 ));
-                self.flash(format!("Đã xóa {} invoice", deleted),
-                           Color32::from_rgb(90, 180, 110));
+
+                if res.processing_blocked > 0 {
+                    self.push_log(LogLevel::Warn, format!(
+                        "⚠ {} invoice đang xử lý — chưa xóa: {}",
+                        res.processing_blocked,
+                        res.processing_invoice_nos.join(", ")
+                    ));
+                    self.flash(format!(
+                        "Đã xóa {}. Còn {} invoice đang xử lý",
+                        res.deleted, res.processing_blocked),
+                        Color32::from_rgb(220, 160, 70));
+                } else {
+                    self.flash(format!("Đã xóa {} invoice",
+                        res.deleted + res.not_found_invoice_nos.len()),
+                        Color32::from_rgb(90, 180, 110));
+                }
+
                 self.selected_user_delete.clear();
                 self.user_last_click_idx = None;
-                // Refetch list
+                self.reload_rows();
+                // Refetch server list để UI đồng bộ
                 self.sync_user_state_once();
             }
             Err(e) => {
@@ -654,7 +721,6 @@ impl ToKhaiApp {
                 self.flash(format!("Lỗi xóa: {}", e), Color32::from_rgb(220, 90, 90));
             }
         }
-        let _ = n;
     }
 
     /// Patch 37.63.6: Toggle 1 invoice trong selection. Nếu `shift_held` + có anchor → range select.
@@ -899,12 +965,39 @@ impl ToKhaiApp {
         }).collect()
     }
 
-    /// Patch 37.63.12: USER cũng render từ LOCAL rows_all (như WORKER/ADMIN) — không
-    /// còn chỉ dùng server_invoices. Lý do: USER drop → local SQLite add ngay, UI
-    /// hiện liền. Status từ server sẽ merge vào local qua sync_user_state_once
-    /// (upsert_from_server) khi WS event tới.
+    /// Patch 37.63.14: USER role — MERGE server + local-not-in-server, ưu tiên server
+    /// khi trùng invoice_no.
+    ///
+    /// Lý do: USER làm việc dựa trên SERVER là nguồn chính (sau upload backend lưu để
+    /// WORKER xử lý). Local SQLite chỉ là buffer tạm giữa lúc drop → upload chưa xong.
+    /// Khi server đã có → ưu tiên hiển thị theo server (có status real từ AI/ECUS),
+    /// local-only row chỉ hiện trong lúc upload đang chạy.
+    ///
+    /// Cho WORKER/ADMIN: vẫn render từ rows_all (local SQLite) như cũ, vì WORKER đã
+    /// sync từ backend qua sync_worker_state_once (upsert_from_backend).
     pub fn display_rows(&self) -> Vec<InvoiceRow> {
-        self.rows_all.clone()
+        match self.ui_role {
+            UiRole::User => {
+                let server_rows = self.user_rows_from_server();
+                if server_rows.is_empty() && self.rows_all.is_empty() {
+                    return Vec::new();
+                }
+                let server_nos: std::collections::HashSet<String> = server_rows.iter()
+                    .map(|r| r.invoice_no.clone()).collect();
+                let mut merged: Vec<InvoiceRow> = Vec::with_capacity(
+                    server_rows.len() + self.rows_all.len()
+                );
+                merged.extend(server_rows.into_iter());
+                // Local rows chưa có trên server (đang upload hoặc upload fail)
+                for r in self.rows_all.iter() {
+                    if !server_nos.contains(&r.invoice_no) {
+                        merged.push(r.clone());
+                    }
+                }
+                merged
+            }
+            _ => self.rows_all.clone(),
+        }
     }
 
     /// Patch 37.63: user bấm OK trên notification popup → mark-all-read + đóng popup.
