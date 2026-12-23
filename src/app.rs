@@ -690,6 +690,27 @@ impl ToKhaiApp {
         self.push_log(LogLevel::Warn, "⏹ Scheduler WORKER: STOP");
     }
 
+    /// Patch 37.63.10: WORKER xóa invoice local (chỉ local SQLite, không đụng backend).
+    /// Dùng để clean up các invoice kẹt từ phiên cũ (vd sau khi USER xóa backend
+    /// nhưng WORKER vẫn còn trong local DB — những entry stale).
+    pub fn action_worker_delete_local(&mut self) {
+        if self.scheduler_state != WorkerScheduler::Idle {
+            self.flash("Dừng scheduler trước khi xóa local",
+                       Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        let ids: Vec<i64> = self.selected_worker_force.iter().copied().collect();
+        if ids.is_empty() {
+            self.flash("Chọn ít nhất 1 invoice", Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        self.push_log(LogLevel::Info, format!(
+            "🗑 Xóa local {} invoice (không đụng backend)", ids.len()
+        ));
+        let _ = self.worker.cmd_tx.send(WorkerCmd::Delete(ids));
+        self.selected_worker_force.clear();
+    }
+
     /// Patch 37.63.1: WORKER user bấm "⚡ Force xử lý đã chọn".
     /// Chỉ hoạt động khi scheduler_state = Idle. Khi đang chạy (Running/Sleeping) → refuse.
     /// Force = xử lý ngay các invoice đã tick, không chờ mốc 30 phút.

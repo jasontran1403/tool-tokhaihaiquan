@@ -145,21 +145,47 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state {
                         WorkerScheduler::Idle => {
-                            // Patch 37.63.1: 2 nút cạnh nhau khi Idle — Start auto + Force
+                            // Patch 37.63.1: 3 nút cạnh nhau khi Idle — Start auto + Force + Xóa local
                             let n_sel = app.selected_worker_force.len();
-                            let force_enabled = n_sel > 0;
-                            ui.add_enabled_ui(force_enabled, |ui| {
+                            let has_sel = n_sel > 0;
+
+                            // Patch 37.63.10: Xóa local (clean up invoice kẹt, không đụng backend)
+                            ui.add_enabled_ui(has_sel, |ui| {
+                                let btn = egui::Button::new(RichText::new(
+                                        format!("🗑 Xóa local ({})", n_sel)
+                                    ).size(14.0).color(Color32::WHITE).strong())
+                                    .fill(if has_sel {
+                                        Color32::from_rgb(200, 100, 140)
+                                    } else {
+                                        Color32::from_rgb(90, 90, 100)
+                                    })
+                                    .rounding(6.0);
+                                let r = ui.add(btn);
+                                if !has_sel {
+                                    r.clone().on_disabled_hover_text(
+                                        "Tick chọn invoice để xóa khỏi local");
+                                } else if r.on_hover_text(
+                                    "Xóa invoice đã chọn KHỎI LOCAL SQLITE.\n\
+                                     Không đụng backend. Dùng để clean up entry kẹt."
+                                ).clicked()
+                                {
+                                    app.action_worker_delete_local();
+                                }
+                            });
+                            ui.add_space(4.0);
+
+                            ui.add_enabled_ui(has_sel, |ui| {
                                 let btn = egui::Button::new(RichText::new(
                                         format!("⚡ Force xử lý ({})", n_sel)
                                     ).size(15.0).color(Color32::WHITE).strong())
-                                    .fill(if force_enabled {
+                                    .fill(if has_sel {
                                         Color32::from_rgb(220, 140, 60)
                                     } else {
                                         Color32::from_rgb(90, 90, 100)
                                     })
                                     .rounding(6.0);
                                 let r = ui.add(btn);
-                                if !force_enabled {
+                                if !has_sel {
                                     r.clone().on_disabled_hover_text(
                                         "Tick chọn invoice ở bảng bên dưới trước");
                                 } else if r.on_hover_text(

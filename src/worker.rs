@@ -436,8 +436,25 @@ fn run_loop(
                     message: "Yêu cầu dừng tất cả job đang chạy".into() });
             }
             WorkerCmd::Delete(ids) => {
-                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                    message: format!("Xoá {} invoice", ids.len()) });
+                // Patch 37.63.10: THỰC SỰ xóa local SQLite (trước giờ chỉ log).
+                // Mở DB mutable connection riêng vì db trong scope là &Db immutable.
+                match Db::open() {
+                    Ok(mut db_mut) => match db_mut.delete_many(&ids) {
+                        Ok(n) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                                message: format!("🗑 Xóa local: {} invoice (yêu cầu {})", n, ids.len()) });
+                            let _ = msg_tx.send(WorkerMsg::AllChanged);
+                        }
+                        Err(e) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                                message: format!("Xóa local fail: {}", e) });
+                        }
+                    },
+                    Err(e) => {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                            message: format!("Mở DB fail khi xóa: {}", e) });
+                    }
+                }
             }
 
             // ───── Patch 37.63: Worker scheduler (30 min quét 1 lần) ─────
