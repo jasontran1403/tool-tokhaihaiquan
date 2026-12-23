@@ -1,0 +1,546 @@
+use serde::{Deserialize, Serialize};
+
+/// Luồng nghiệp vụ: Nhập khẩu hay Xuất khẩu
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlowType {
+    Import,
+    Export,
+}
+
+impl FlowType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FlowType::Import => "IMPORT",
+            FlowType::Export => "EXPORT",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "EXPORT" => FlowType::Export,
+            _ => FlowType::Import,
+        }
+    }
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            FlowType::Import => "Nhập khẩu",
+            FlowType::Export => "Xuất khẩu",
+        }
+    }
+    pub fn icon(&self) -> &'static str {
+        match self {
+            FlowType::Import => "📥",
+            FlowType::Export => "📤",
+        }
+    }
+}
+
+/// Patch 37.32: Vai trò của 1 file phụ trong bộ hồ sơ IMPORT.
+/// EXPORT chỉ có 1 file merged → không dùng cấu trúc này.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileRole {
+    /// Commercial Invoice (filename có "_SCI")
+    Sci,
+    /// Airway Bill (filename có "AWB" / "WAYBILL")
+    Awb,
+    /// Thông báo hàng đến (filename có "thong bao hang den" / "TBHD") — .docx/.doc/.pdf
+    Notice,
+}
+
+impl FileRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sci => "SCI",
+            Self::Awb => "AWB",
+            Self::Notice => "NOTICE",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_uppercase().as_str() {
+            "SCI" => Some(Self::Sci),
+            "AWB" => Some(Self::Awb),
+            "NOTICE" => Some(Self::Notice),
+            _ => None,
+        }
+    }
+}
+
+/// Patch 37.32: 1 file phụ (role + path). Serialize thành JSON để lưu DB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraFile {
+    pub role: FileRole,
+    pub path: String,
+}
+
+/// Trạng thái xử lý của 1 Invoice.
+///
+/// Patch 37.63: THÊM variant `Warning` — AI đã trích xuất xong nhưng cross-check
+/// (ví dụ số vận đơn trên AWB vs SCI vs Notice không khớp) báo lỗi. Invoice ở
+/// trạng thái này KHÔNG được chọn vào batch ECUS tự động (WORKER role filter out).
+/// USER cần vào Đối chiếu để verify thủ công rồi mới cho qua.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvoiceStatus {
+    Uploaded,
+    Queued,
+    AiProcessing,
+    Ready,
+    /// Patch 37.63: AI xong nhưng cross-check không đạt (vd. số vận đơn mismatch)
+    Warning,
+    EcusProcessing,
+    Done,
+    Error,
+}
+
+impl InvoiceStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uploaded => "uploaded",
+            Self::Queued => "queued",
+            Self::AiProcessing => "ai_processing",
+            Self::Ready => "ready",
+            Self::Warning => "warning",
+            Self::EcusProcessing => "ecus_processing",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "queued" => Self::Queued,
+            "ai_processing" => Self::AiProcessing,
+            "ready" => Self::Ready,
+            "warning" => Self::Warning,
+            "ecus_processing" => Self::EcusProcessing,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            _ => Self::Uploaded,
+        }
+    }
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            Self::Uploaded => "Chờ xử lý",
+            Self::Queued => "Đang xử lý data",
+            Self::AiProcessing => "Đang xử lý data",
+            Self::Ready => "Chờ tạo tờ khai",
+            Self::Warning => "Cảnh báo (mismatch)",
+            Self::EcusProcessing => "Đang tạo tờ khai",
+            Self::Done => "Đã tạo tờ khai thành công",
+            Self::Error => "Tạo tờ khai lỗi",
+        }
+    }
+    pub fn is_selectable(&self) -> bool {
+        matches!(self, Self::Uploaded | Self::Ready | Self::Done | Self::Error)
+    }
+    pub fn is_processing(&self) -> bool {
+        matches!(self, Self::Queued | Self::AiProcessing | Self::EcusProcessing)
+    }
+    /// Patch 37.63: Warning invoice → WORKER skip ECUS, cho AI chạy bình thường.
+    pub fn is_warning(&self) -> bool {
+        matches!(self, Self::Warning)
+    }
+    pub fn row_tint(&self, is_dark: bool) -> Option<egui::Color32> {
+        use egui::Color32 as C;
+        let (light, dark) = match self {
+            Self::Uploaded => return None,
+            Self::Queued => (C::from_rgb(255, 243, 205), C::from_rgb(85, 70, 30)),
+            Self::AiProcessing => (C::from_rgb(255, 225, 150), C::from_rgb(110, 85, 25)),
+            Self::Ready => (C::from_rgb(220, 240, 220), C::from_rgb(40, 70, 40)),
+            Self::Warning => (C::from_rgb(255, 230, 190), C::from_rgb(120, 85, 20)),
+            Self::EcusProcessing => (C::from_rgb(205, 230, 255), C::from_rgb(35, 65, 100)),
+            Self::Done => (C::from_rgb(190, 230, 190), C::from_rgb(35, 85, 40)),
+            Self::Error => (C::from_rgb(255, 215, 215), C::from_rgb(110, 40, 40)),
+        };
+        Some(if is_dark { dark } else { light })
+    }
+    pub fn label_color(&self, is_dark: bool) -> egui::Color32 {
+        use egui::Color32 as C;
+        let (light, dark) = match self {
+            Self::Uploaded => (C::from_rgb(90, 90, 100), C::from_rgb(180, 180, 190)),
+            Self::Queued => (C::from_rgb(130, 95, 20), C::from_rgb(230, 190, 80)),
+            Self::AiProcessing => (C::from_rgb(160, 100, 20), C::from_rgb(240, 180, 60)),
+            Self::Ready => (C::from_rgb(40, 110, 50), C::from_rgb(140, 220, 150)),
+            Self::Warning => (C::from_rgb(180, 110, 30), C::from_rgb(255, 180, 60)),
+            Self::EcusProcessing => (C::from_rgb(30, 85, 160), C::from_rgb(130, 180, 240)),
+            Self::Done => (C::from_rgb(30, 110, 40), C::from_rgb(100, 220, 120)),
+            Self::Error => (C::from_rgb(170, 40, 40), C::from_rgb(240, 120, 120)),
+        };
+        if is_dark { dark } else { light }
+    }
+}
+
+// ───────── Patch 37.63: UI Role (USER / WORKER / ADMIN) ─────────
+
+/// Vai trò UI: quyết định layout + hành động cho phép.
+///
+/// Parse từ `auth.user.role` (backend trả "USER"/"WORKER"/"ADMIN").
+/// Fallback: nếu thiếu/role không rõ → User (restricted layout) để an toàn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiRole {
+    /// USER: upload folder, xem invoice CỦA MÌNH, nút Đối chiếu (read-only).
+    /// Không thấy checkbox chọn, không thấy nút xử lý/auto.
+    User,
+    /// WORKER: xem invoice CỦA TẤT CẢ user. Có nút Start/Stop scheduler 30 phút.
+    /// Khi Start → quét DB, chạy AI batch + ECUS cho invoice chưa xử lý (skip WARNING ở ECUS).
+    Worker,
+    /// ADMIN: layout cũ (full control thủ công). Giữ nguyên code hiện tại.
+    Admin,
+}
+
+impl UiRole {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_ascii_uppercase().as_str() {
+            "ADMIN" => Self::Admin,
+            "WORKER" => Self::Worker,
+            _ => Self::User,
+        }
+    }
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::User => "Người dùng",
+            Self::Worker => "Worker",
+            Self::Admin => "Quản trị",
+        }
+    }
+    pub fn badge_color(self) -> egui::Color32 {
+        use egui::Color32 as C;
+        match self {
+            Self::User => C::from_rgb(90, 160, 220),
+            Self::Worker => C::from_rgb(140, 95, 220),
+            Self::Admin => C::from_rgb(220, 120, 60),
+        }
+    }
+}
+
+// ───────── Patch 37.63: Worker Scheduler State ─────────
+
+/// Trạng thái scheduler của tool khi chạy ở role WORKER.
+///
+/// Flow:
+///   Idle → user bấm Start → Sleeping{until = now + 30min} → tick đến giờ → Running
+///   → xong JOB → Sleeping tới mốc 30 phút TIẾP THEO (ví dụ 9:49 xong thì chờ 9:50 OR
+///   mốc kế).
+///   user bấm Stop → quay về Idle (không tick nữa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerScheduler {
+    /// Scheduler chưa được bật — không scan.
+    Idle,
+    /// Đang trong JOB (quét + AI + ECUS chạy). Không nhận JOB mới.
+    Running,
+    /// Đã Start nhưng tạm thời idle giữa các lần scan.
+    /// `next_scan_at_unix` = Unix timestamp của mốc 30 phút tiếp theo (tròn phút).
+    Sleeping { next_scan_at_unix: i64 },
+}
+
+impl WorkerScheduler {
+    pub fn label_vi(self) -> &'static str {
+        match self {
+            Self::Idle => "DỪNG",
+            Self::Running => "ĐANG CHẠY",
+            Self::Sleeping { .. } => "CHỜ LỊCH",
+        }
+    }
+    pub fn badge_color(self) -> egui::Color32 {
+        use egui::Color32 as C;
+        match self {
+            Self::Idle => C::from_rgb(140, 140, 150),
+            Self::Running => C::from_rgb(90, 180, 110),
+            Self::Sleeping { .. } => C::from_rgb(90, 160, 230),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Carrier {
+    Ups,
+    Dhl,
+    Fedex,
+    Unknown,
+}
+
+impl Carrier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ups => "UPS",
+            Self::Dhl => "DHL",
+            Self::Fedex => "FEDEX",
+            Self::Unknown => "N/A",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        let u = s.to_uppercase();
+        if u.contains("UPS") { return Self::Ups; }
+        if u.contains("DHL") { return Self::Dhl; }
+        if u.contains("FEDEX") || u.contains("FED EX") { return Self::Fedex; }
+        Self::Unknown
+    }
+    pub fn delivery_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Ups => Some("06DSED2"),
+            Self::Dhl => Some("06DSED1"),
+            Self::Fedex => Some("06DSEDA"),
+            Self::Unknown => None,
+        }
+    }
+    pub fn flight_prefix(&self, weekday_mon1: u8) -> Option<&'static str> {
+        match self {
+            Self::Ups => Some("OZ0736"),
+            Self::Dhl => Some("LD0562"),
+            Self::Fedex => match weekday_mon1 {
+                1..=4 => Some("FX6091"),
+                5 => Some("FX6067"),
+                6 => Some("FX6065"),
+                _ => Some("FX6091"),
+            },
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// 1 Invoice = 1 bộ hồ sơ (1 folder con) từ máy user
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invoice {
+    pub id: i64,
+    pub flow: FlowType,
+    pub invoice_no: String,
+    pub folder_name: String,
+    pub folder_path: String,
+    pub pdf_path: String,
+    pub xlsx_path: Option<String>,
+    pub carrier: Carrier,
+    pub status: InvoiceStatus,
+    pub split_count: Option<u32>,
+    pub ai_data_json: Option<String>,
+    pub error_message: Option<String>,
+    pub current_step: Option<String>,
+    pub progress_pct: Option<f32>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub done_at: Option<String>,
+    /// Patch 37.32: Các file phụ của IMPORT (SCI/AWB/NOTICE). Empty với EXPORT.
+    #[serde(default)]
+    pub extra_files: Vec<ExtraFile>,
+    /// Patch 37.32: Mã loại hình (IMPORT only), parse từ tên file xlsx "HANG NHAP_E11_...".
+    #[serde(default)]
+    pub ma_loai_hinh: Option<String>,
+    /// Patch 37.62: Số thứ tự tờ khai (STT) do ECUS5 cấp sau khi Click Ghi thành công.
+    /// Đọc từ edit cạnh label "STT:" ở top-right form (cả EDA lẫn IDA).
+    /// Dùng để UI hiện badge "Tờ khai #<số>" thay cho "Đã tạo tờ khai" generic.
+    #[serde(default)]
+    pub so_to_khai: Option<String>,
+}
+
+/// Row render trong UI (snapshot từ DB)
+#[derive(Debug, Clone)]
+pub struct InvoiceRow {
+    pub id: i64,
+    pub flow: FlowType,
+    pub invoice_no: String,
+    pub folder_name: String,
+    pub carrier: Carrier,
+    pub status: InvoiceStatus,
+    pub split_count: Option<u32>,
+    pub current_step: Option<String>,
+    pub progress_pct: Option<f32>,
+    pub error_message: Option<String>,
+    pub done_at: Option<String>,
+    pub pdf_path: String,
+    pub has_ai_data: bool,
+    pub cross_warning: Option<String>,
+    /// Patch 37.62: STT tờ khai (nếu đã tạo thành công).
+    pub so_to_khai: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanResult {
+    pub valid: Vec<ScannedFolder>,
+    pub invalid: Vec<ScanError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScannedFolder {
+    pub folder_name: String,
+    pub folder_path: String,
+    /// MAIN pdf: EXPORT = merged file, IMPORT = SCI
+    pub pdf_path: String,
+    pub xlsx_path: Option<String>,
+    pub tentative_invoice_no: String,
+    pub carrier: Carrier,
+    pub total_size_bytes: u64,
+    /// Patch 37.32: Các file phụ của IMPORT (AWB pdf + arrival notice doc/pdf).
+    pub extra_files: Vec<ExtraFile>,
+    /// Patch 37.32: Mã loại hình parse từ tên xlsx IMPORT.
+    pub ma_loai_hinh: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanError {
+    pub folder_name: String,
+    pub folder_path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcusStartStep {
+    Full,
+    DanhSachHang,
+    VanDon,
+    HoaDon,
+    VanChuyen,
+}
+
+impl EcusStartStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Từ đầu",
+            Self::DanhSachHang => "Danh sách hàng (Import Excel)",
+            Self::VanDon => "Vận đơn",
+            Self::HoaDon => "Hóa đơn",
+            Self::VanChuyen => "Vận chuyển (chỉ Xuất)",
+        }
+    }
+    pub fn all() -> &'static [Self] {
+        &[Self::Full, Self::DanhSachHang, Self::VanDon, Self::HoaDon, Self::VanChuyen]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAction {
+    CloseForm,
+    NewDeclaration,
+    SwitchFlow(FlowType),
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerCmd {
+    AddFolders(FlowType, Vec<ScannedFolder>, bool),
+    Process(Vec<i64>, bool, bool, EcusStartStep),
+    StopAll,
+    Delete(Vec<i64>),
+    /// Patch 37.63: bật chế độ scheduler WORKER (30 phút quét 1 lần).
+    SchedulerStart,
+    /// Patch 37.63: tắt scheduler WORKER (quay lại Idle).
+    SchedulerStop,
+    /// Patch 37.63: tick ngay bây giờ — UI gửi mỗi vài giây khi state = Sleeping.
+    /// Worker tự check `now >= next_scan_at_unix` → nếu phải thì start JOB.
+    /// (không dùng chrono scheduler riêng cho đơn giản + để UI thấy ngay).
+    SchedulerTick,
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerMsg {
+    InvoiceChanged(i64),
+    AllChanged,
+    Log { level: LogLevel, message: String },
+    ActiveJobsChanged(Vec<ActiveJob>),
+    SessionExpired,
+    JobProgress {
+        batch_id: i64,
+        stage: String,
+        succeeded: i32,
+        errored: i32,
+        total: i32,
+        finished: bool,
+    },
+    EcusProgress {
+        invoice_no: String,
+        idx: usize,
+        total: usize,
+        step: String,
+        step_idx: usize,
+        step_total: usize,
+        step_data: String,
+    },
+    /// Patch 37.35: Worker báo đã xong TOÀN BỘ pipeline (mọi batch AI + ECUS stage nếu có).
+    /// UI dùng signal này để trigger finished_at → auto-close modal.
+    /// Không dùng per-batch `JobProgress.finished=true` để trigger close nữa,
+    /// vì 1 pipeline có thể có 2 batch (XK + NK) chạy tuần tự.
+    PipelineFinished,
+    /// Patch 37.63: Worker thông báo state scheduler thay đổi (UI badge).
+    SchedulerStateChanged(WorkerScheduler),
+    /// Patch 37.63: Worker thông báo đã quét xong + bao nhiêu invoice sẽ xử lý.
+    SchedulerScanned { xk: usize, nk: usize, warning_skipped: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveJob {
+    pub invoice_no: String,
+    pub stage: JobStage,
+    pub progress_pct: Option<f32>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStage {
+    Uploading,
+    WaitingAi,
+    AiExtracting,
+    EcusAutomation,
+}
+
+impl JobStage {
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            Self::Uploading => "Đang upload",
+            Self::WaitingAi => "Chờ AI",
+            Self::AiExtracting => "AI đang đọc PDF",
+            Self::EcusAutomation => "Đang nhập ECUS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LogLevel { Info, Warn, Error, Success }
+
+impl LogLevel {
+    pub fn color(&self) -> egui::Color32 {
+        use egui::Color32 as C;
+        match self {
+            Self::Info => C::from_rgb(180, 180, 190),
+            Self::Warn => C::from_rgb(230, 180, 60),
+            Self::Error => C::from_rgb(230, 80, 80),
+            Self::Success => C::from_rgb(90, 200, 100),
+        }
+    }
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Info => "INFO ",
+            Self::Warn => "WARN ",
+            Self::Error => "ERROR",
+            Self::Success => "OK   ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OverlaySnapshot {
+    pub active_jobs: Vec<ActiveJob>,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState { Idle, Running }
+
+impl WorkerState {
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            Self::Idle => "Rảnh",
+            Self::Running => "Đang chạy",
+        }
+    }
+}
+
+// ═══════ Global UI logger ═══════
+use crossbeam_channel::Sender;
+use std::sync::OnceLock;
+
+pub static UI_LOG_TX: OnceLock<Sender<WorkerMsg>> = OnceLock::new();
+
+pub fn ui_log(level: LogLevel, message: impl Into<String>) {
+    if let Some(tx) = UI_LOG_TX.get() {
+        let _ = tx.send(WorkerMsg::Log { level, message: message.into() });
+    }
+}
+
+pub fn ui_log_info(message: impl Into<String>) {
+    ui_log(LogLevel::Info, message);
+}

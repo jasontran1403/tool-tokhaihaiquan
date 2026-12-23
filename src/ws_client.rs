@@ -1,0 +1,99 @@
+//! WebSocket client cho real-time status update từ backend.
+//! Subscribe vào ws://host/api/ecus/ws → nhận event khi AI xong
+//! → push vào channel để worker/UI update ngay.
+
+use crossbeam_channel::Sender;
+use serde::Deserialize;
+use std::thread;
+use std::time::Duration;
+
+/// Event backend push qua WS.
+///
+/// Types:
+///   - "status_changed" (per-invoice, legacy): invoice_no + status + optional data
+///   - "job_progress" (per-batch): batch_id + stage + succeeded/errored/total
+///   - "job_done" (per-batch): batch_id + invoices[] với full data cho từng invoice
+#[derive(Debug, Clone, Deserialize)]
+pub struct WsEvent {
+    pub event: String,
+    // Per-invoice fields
+    #[serde(default)]
+    pub invoice_no: Option<String>,
+    pub status: Option<String>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+    // Per-batch (job) fields
+    #[serde(default)]
+    pub batch_id: Option<i64>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub total: Option<i32>,
+    #[serde(default)]
+    pub succeeded: Option<i32>,
+    #[serde(default)]
+    pub errored: Option<i32>,
+    #[serde(default)]
+    pub invoices: Option<Vec<WsInvoiceResult>>,
+}
+
+/// 1 invoice trong event job_done
+#[derive(Debug, Clone, Deserialize)]
+pub struct WsInvoiceResult {
+    pub invoice_no: String,
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+pub fn spawn_ws_listener(base_url: String, tx: Sender<WsEvent>) {
+    thread::Builder::new()
+        .name("ws-listener".into())
+        .spawn(move || {
+            let ws_url = base_url
+                .replace("http://", "ws://")
+                .replace("https://", "wss://")
+                + "/api/ecus/ws";
+
+            loop {
+                match connect_and_listen(&ws_url, &tx) {
+                    Ok(_) => {
+                        tracing::info!("WS closed normally, reconnecting in 5s");
+                    }
+                    Err(e) => {
+                        tracing::warn!("WS error: {} — reconnect in 5s", e);
+                    }
+                }
+                thread::sleep(Duration::from_secs(5));
+            }
+        })
+        .ok();
+}
+
+fn connect_and_listen(ws_url: &str, tx: &Sender<WsEvent>) -> Result<(), tungstenite::Error> {
+    let (mut socket, _resp) = tungstenite::connect(ws_url)?;
+    tracing::info!("WS connected: {}", ws_url);
+
+    loop {
+        let msg = socket.read()?;
+        match msg {
+            tungstenite::Message::Text(txt) => {
+                if let Ok(ev) = serde_json::from_str::<WsEvent>(&txt) {
+                    if tx.send(ev).is_err() {
+                        return Ok(()); // receiver dropped → exit
+                    }
+                }
+            }
+            tungstenite::Message::Close(_) => {
+                return Ok(());
+            }
+            tungstenite::Message::Ping(data) => {
+                let _ = socket.send(tungstenite::Message::Pong(data));
+            }
+            _ => {}
+        }
+    }
+}

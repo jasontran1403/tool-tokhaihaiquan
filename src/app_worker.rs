@@ -1,0 +1,280 @@
+//! Patch 37.63: Layout dành riêng cho role WORKER.
+//!
+//! WORKER là người xử lý batch cho TẤT CẢ user:
+//!  - Mặc định trạng thái IDLE (Dừng). Bấm "▶ Start" → scheduler bắt đầu.
+//!  - Scheduler scan 30 phút/lần. Tại mỗi mốc:
+//!      * Load invoice CỦA MỌI USER có status = Uploaded (chưa xử lý AI).
+//!      * Gọi AI batch (XK + NK song song).
+//!      * Sau khi AI xong → lọc ra invoice NOT Warning → chạy ECUS automation.
+//!      * Invoice Warning chỉ dừng ở Ready (USER verify thủ công rồi mới tạo).
+//!  - 1 JOB tại 1 thời điểm. Nếu scan 10:00 còn chạy đến 10:49 → chờ mốc 10:50.
+//!    (nếu quá mốc tiếp theo thì lấy mốc kế).
+//!  - Bấm "⏹ Stop" → về Idle. Không tick nữa cho đến khi bấm Start lại.
+//!
+//! WORKER KHÔNG upload hồ sơ (role USER upload). WORKER chỉ XỬ LÝ.
+//!
+//! Hiển thị:
+//!  - Thẻ lớn ở trên: trạng thái scheduler (IDLE/RUNNING/SLEEPING) + nút Start/Stop.
+//!  - Bảng invoice (read-only, không checkbox, không nút per-row) với filter.
+//!  - Log + status bar như admin.
+
+use crate::app::ToKhaiApp;
+use crate::models::*;
+use egui::{Color32, RichText};
+use egui_extras::{Column, TableBuilder};
+
+pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("worker_header").exact_height(38.0).show(ctx, |ui| {
+        ui.add_space(4.0);
+        app.ui_header_bar(ui);
+    });
+    egui::TopBottomPanel::top("worker_control").exact_height(100.0).show(ctx, |ui| {
+        ui.add_space(6.0);
+        render_scheduler_card(app, ui);
+    });
+    egui::TopBottomPanel::bottom("worker_status").exact_height(28.0).show(ctx, |ui| {
+        app.ui_status_bar(ui);
+    });
+    egui::TopBottomPanel::bottom("worker_log").resizable(true)
+        .default_height(180.0).min_height(80.0)
+        .show(ctx, |ui| { app.ui_log(ui); });
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        if !app.active_jobs_is_empty() {
+            app.ui_active_card(ui);
+            ui.add_space(6.0);
+        }
+        render_worker_table(app, ui);
+    });
+
+    // Reuse popup từ admin (progress/session/not-running/... nếu cần)
+    app.ui_job_session_modal(ctx);
+    app.ui_ecus_not_running_popup(ctx);
+    app.ui_ecus_version_unsupported_popup(ctx);
+    app.ui_view_data(ctx);
+    app.ui_toast(ctx);
+}
+
+/// Thẻ lớn hiển thị state scheduler + button.
+fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    let state = app.scheduler_state;
+    let is_dark = app.is_dark();
+
+    let bg = if is_dark {
+        Color32::from_rgb(35, 35, 45)
+    } else {
+        Color32::from_rgb(245, 245, 250)
+    };
+
+    egui::Frame::group(ui.style())
+        .fill(bg)
+        .rounding(8.0)
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Badge trạng thái
+                egui::Frame::none()
+                    .fill(state.badge_color())
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(state.label_vi())
+                            .color(Color32::WHITE).strong().size(16.0));
+                    });
+                ui.add_space(10.0);
+
+                // Mô tả state
+                match state {
+                    WorkerScheduler::Idle => {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Scheduler đang dừng.").size(14.0));
+                            ui.label(RichText::new("Bấm ▶ Start để bắt đầu quét 30 phút/lần.")
+                                .color(Color32::GRAY).size(12.5));
+                        });
+                    }
+                    WorkerScheduler::Running => {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Đang xử lý batch — vui lòng chờ.").size(14.0));
+                            ui.label(RichText::new("Khi xong, scheduler sẽ chờ tới mốc 30 phút tiếp theo.")
+                                .color(Color32::GRAY).size(12.5));
+                        });
+                    }
+                    WorkerScheduler::Sleeping { next_scan_at_unix } => {
+                        let now = chrono::Utc::now().timestamp();
+                        let remain = (next_scan_at_unix - now).max(0);
+                        let mins = remain / 60;
+                        let secs = remain % 60;
+                        let utc_dt = chrono::DateTime::<chrono::Utc>::from_timestamp(
+                            next_scan_at_unix, 0
+                        ).unwrap_or_else(chrono::Utc::now);
+                        let next_hhmm = utc_dt
+                            .with_timezone(&chrono::Local)
+                            .format("%H:%M")
+                            .to_string();
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!(
+                                "⏳ Scan tiếp theo lúc {} (còn {:02}:{:02})",
+                                next_hhmm, mins, secs
+                            )).size(14.0));
+                            ui.label(RichText::new(
+                                "Không có job nào đang chạy. Chờ đến giờ sẽ tự quét."
+                            ).color(Color32::GRAY).size(12.5));
+                        });
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match state {
+                        WorkerScheduler::Idle => {
+                            if ui.add(egui::Button::new(RichText::new("▶ Start").size(16.0)
+                                    .color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(70, 170, 95))
+                                    .rounding(6.0))
+                                .on_hover_text("Bắt đầu quét hồ sơ 30 phút/lần")
+                                .clicked()
+                            {
+                                app.action_scheduler_start();
+                            }
+                        }
+                        WorkerScheduler::Running | WorkerScheduler::Sleeping { .. } => {
+                            if ui.add(egui::Button::new(RichText::new("⏹ Stop").size(16.0)
+                                    .color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(220, 90, 90))
+                                    .rounding(6.0))
+                                .on_hover_text("Dừng scheduler. Job đang chạy sẽ chạy nốt rồi dừng.")
+                                .clicked()
+                            {
+                                app.action_scheduler_stop();
+                            }
+                        }
+                    }
+                });
+            });
+        });
+}
+
+/// Bảng invoice read-only của WORKER (xem được invoice của TẤT CẢ user).
+/// Khác USER: không có nút Đối chiếu per-row; có thêm cột "User" cho biết hồ sơ của ai.
+fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
+    let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 10.0;
+    let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
+    let is_dark = app.is_dark();
+
+    // Toolbar mini — chỉ filter + search
+    ui.horizontal(|ui| {
+        let (done, warning, error, pending) = app.rows_summary();
+        ui.label(RichText::new(format!(
+            "Tổng: {} | ✅ Done: {} | ⚠ Warning: {} | ❌ Lỗi: {} | ⏳ Chờ: {}",
+            app.rows_all_len(), done, warning, error, pending
+        )).color(Color32::GRAY).size(12.5));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            app.ui_filter_search(ui);
+        });
+    });
+    ui.add_space(4.0);
+
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::initial(100.0).at_least(80.0))
+        .column(Column::initial(140.0).at_least(110.0))
+        .column(Column::initial(290.0).at_least(180.0))
+        .column(Column::initial(200.0))
+        .column(Column::remainder().at_least(160.0))
+        .header(32.0, |mut header| {
+            header.col(|ui| { ui.strong("Dạng"); });
+            header.col(|ui| { ui.strong("Số Invoice"); });
+            header.col(|ui| { ui.strong("Folder"); });
+            header.col(|ui| { ui.strong("Trạng thái"); });
+            header.col(|ui| { ui.strong("Chi tiết / Tiến độ"); });
+        })
+        .body(|mut body| {
+            for row in &filtered {
+                body.row(text_h, |mut tr| {
+                    tr.col(|ui| {
+                        let (icon, text, color) = match row.flow {
+                            FlowType::Import => ("📥", "Nhập khẩu", Color32::from_rgb(100, 140, 210)),
+                            FlowType::Export => ("📤", "Xuất khẩu", Color32::from_rgb(70, 180, 110)),
+                        };
+                        ui.label(RichText::new(format!("{} {}", icon, text))
+                            .color(color).size(12.0).strong());
+                    });
+                    tr.col(|ui| {
+                        if row.has_ai_data {
+                            if ui.add(egui::Button::new(RichText::new(format!("👁 #{}", row.invoice_no))
+                                    .color(Color32::from_rgb(70, 160, 230)).strong())
+                                    .fill(Color32::from_rgba_unmultiplied(70, 130, 180, 60))
+                                    .rounding(6.0))
+                                .clicked()
+                            {
+                                app.open_view_data(row.id, &row.invoice_no);
+                            }
+                        } else {
+                            ui.monospace(&row.invoice_no);
+                        }
+                    });
+                    tr.col(|ui| { ui.label(&row.folder_name).on_hover_text(&row.pdf_path); });
+                    tr.col(|ui| {
+                        if row.cross_warning.is_some() || row.status == InvoiceStatus::Warning {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(255, 180, 60))
+                                .rounding(4.0)
+                                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("⚠ WARNING — skip ECUS")
+                                        .color(Color32::WHITE).strong().size(12.0));
+                                });
+                        } else if row.status == InvoiceStatus::Done {
+                            if let Some(stt) = &row.so_to_khai {
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(90, 180, 110))
+                                    .rounding(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(format!("📋 Tờ khai #{}", stt))
+                                            .color(Color32::WHITE).strong().size(12.5));
+                                    });
+                            } else {
+                                let fg = row.status.label_color(is_dark);
+                                ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
+                            }
+                        } else {
+                            let fg = row.status.label_color(is_dark);
+                            ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
+                        }
+                    });
+                    tr.col(|ui| {
+                        if let Some(w) = &row.cross_warning {
+                            ui.label(RichText::new(format!("🚨 {}", w))
+                                .color(Color32::from_rgb(230, 80, 80)).small());
+                        } else if let Some(err) = &row.error_message {
+                            ui.label(RichText::new(format!("⚠ {}", err))
+                                .color(Color32::from_rgb(230, 100, 100)).small());
+                        } else if let Some(step) = &row.current_step {
+                            ui.horizontal(|ui| {
+                                if let Some(pct) = row.progress_pct {
+                                    ui.add(egui::ProgressBar::new(pct / 100.0)
+                                        .desired_width(80.0)
+                                        .text(format!("{:.0}%", pct)));
+                                }
+                                ui.label(RichText::new(step).small().color(Color32::GRAY));
+                            });
+                        } else if let Some(done) = &row.done_at {
+                            ui.label(RichText::new(format!("✓ {}", done))
+                                .color(Color32::from_rgb(90, 180, 110)).small());
+                        }
+                    });
+                });
+            }
+            if filtered.is_empty() {
+                body.row(40.0, |mut tr| {
+                    tr.col(|ui| {
+                        ui.label(RichText::new(
+                            "Chưa có hồ sơ nào trong hệ thống. Khi USER upload, sẽ hiện ở đây."
+                        ).color(Color32::GRAY).italics());
+                    });
+                });
+            }
+        });
+}

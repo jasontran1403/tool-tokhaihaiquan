@@ -1,0 +1,420 @@
+//! HTTP client gọi backend Spring Boot.
+//! Thiết kế ĐỒNG BỘ (blocking) — gọi từ worker thread, không block UI.
+//!
+//! API endpoints:
+//!   POST /api/ecus/upload           — upload 1 PDF (multipart, legacy)
+//!   POST /api/ecus/batch            — upload batch nhiều file (export merged / import multi)
+//!   GET  /api/ecus/batch/{id}
+//!   GET  /api/ecus/status?inv={no}
+//!   GET  /api/ecus/data?inv={no}
+//!   POST /api/ecus/reprocess?inv={no}
+//!   DELETE /api/ecus/invoice/{no}
+
+use crate::models::{Carrier, ExtraFile, FileRole, FlowType};
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const DEFAULT_BASE_URL: &str = "https://ghoul-helpful-salmon.ngrok-free.app";
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const POLL_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct ApiClient {
+    base_url: String,
+    http: reqwest::blocking::Client,
+    token: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+}
+
+#[derive(Debug)]
+pub struct Unauthorized;
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Phiên đăng nhập hết hạn")
+    }
+}
+impl std::error::Error for Unauthorized {}
+
+#[derive(Debug, Serialize)]
+pub struct UploadMeta {
+    pub flow: String,
+    pub folder_name: String,
+    pub carrier: String,
+    pub tentative_invoice_no: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadResponse {
+    pub success: bool,
+    pub job_id: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct StatusResponse {
+    pub status: String,
+    pub progress_pct: Option<f32>,
+    pub message: Option<String>,
+}
+
+/// Patch 37.32: 1 file trong batch item với role (EXPORT = MAIN; IMPORT = SCI/AWB/NOTICE).
+#[derive(Debug, Clone)]
+pub struct BatchFile {
+    pub role: FileRole,
+    pub path: PathBuf,
+}
+
+/// Metadata cho 1 item trong batch upload.
+/// Patch 37.32: thêm `files` (list) + `ma_loai_hinh` cho IMPORT.
+#[derive(Debug, Clone)]
+pub struct BatchItemMeta {
+    pub folder_name: String,
+    pub carrier: Carrier,
+    pub tentative_invoice_no: String,
+    /// IMPORT: nhiều file (SCI + AWB + NOTICE). EXPORT: 1 file (MAIN merged).
+    pub files: Vec<BatchFile>,
+    /// IMPORT: mã loại hình parse từ tên xlsx. EXPORT: None.
+    pub ma_loai_hinh: Option<String>,
+}
+
+impl BatchItemMeta {
+    /// Helper: build từ 1 file duy nhất (EXPORT style). Role mặc định = SCI (backend sẽ hiểu dựa trên flow).
+    pub fn single_file(folder_name: String, carrier: Carrier, tentative_invoice_no: String, pdf_path: PathBuf) -> Self {
+        Self {
+            folder_name, carrier, tentative_invoice_no,
+            files: vec![BatchFile { role: FileRole::Sci, path: pdf_path }],
+            ma_loai_hinh: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchWarning {
+    pub invoice_no: String,
+    pub existing_folder: Option<String>,
+    pub existing_status: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchCreateResponse {
+    pub success: bool,
+    pub batch_id: Option<i64>,
+    pub invoice_count: Option<i32>,
+    pub skipped: Option<Vec<String>>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<BatchWarning>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct BatchInvoiceInfo {
+    pub invoice_no: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct BatchDetailResponse {
+    pub found: bool,
+    pub id: Option<i64>,
+    pub anthropic_batch_id: Option<String>,
+    pub status: Option<String>,
+    pub invoice_count: Option<i32>,
+    pub done_count: Option<i32>,
+    pub error_count: Option<i32>,
+    pub pending_count: Option<i32>,
+    pub error_message: Option<String>,
+    pub invoices: Option<Vec<BatchInvoiceInfo>>,
+}
+
+/// Payload AI trả về sau khi extract xong.
+///
+/// Patch 37.32:
+///   - Field cũ (EXPORT) giữ nguyên tên.
+///   - Field IMPORT thêm vào cuối, tất cả `Option<T>` + `#[serde(default)]`.
+///   - `skip_serializing_if = "Option::is_none"` / `"String::is_empty"` để khi
+///     Rust serialize JSON (lưu DB), **field thiếu sẽ không xuất hiện** (không ghi null) —
+///     invoice XK chỉ có field XK, invoice NK chỉ có field NK.
+///   - `ship_to_company` đổi về `String` (không Option) + skip khi empty — để
+///     `ecus.rs::process_export` dùng `&data.ship_to_company` không cần sửa.
+///
+/// Backend trim so_hoa_don + so_van_don (strip ALL whitespace) trước khi lưu DB.
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct AiExtractData {
+    pub invoice_no: String,
+    pub carrier: String,
+    pub so_van_don: String,
+
+    // Người XK/NK (Export: importer Mỹ; Import: lấy phần company TOP của SCI = Samtec, Inc.)
+    pub nguoi_nk_ten: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nguoi_nk_diachi_1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nguoi_nk_diachi_2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nguoi_nk_diachi_3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nguoi_nk_diachi_4: Option<String>,
+    pub nguoi_nk_ma_nuoc: String,
+
+    // EXPORT only — "" với IMPORT (skip khi empty)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ship_to_company: String,
+
+    // Hóa đơn (dùng cho cả 2 flow)
+    pub so_hoa_don: String,
+    pub dieu_kien_gia: String,
+    pub tong_tri_gia_hd: f64,
+    pub ma_dong_tien_hd: String,
+    pub tri_gia_tinh_thue: f64,
+    pub ma_dong_tien_ttt: String,
+    #[serde(default)]
+    pub freight: f64,
+
+    // Kiện / trọng lượng
+    pub so_kien: i32,
+    pub tong_trong_luong_kg: f64,
+
+    // Ngày (dd/MM/yyyy)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngay_hoa_don: Option<String>,
+
+    // ───────── Patch 37.32: IMPORT only (None với EXPORT, skip khi None) ─────────
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ma_loai_hinh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_from_short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngay_gui: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngay_hang_den: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ngay_khoi_hanh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia_diem_luu_kho: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phuong_tien_vc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia_diem_do_hang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dia_diem_xep_hang: Option<String>,
+}
+
+impl ApiClient {
+    pub fn new() -> Result<Self> {
+        let base_url = std::env::var("ECUS_API_BASE_URL")
+            .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
+            .trim_end_matches('/').to_string();
+        let http = reqwest::blocking::Client::builder()
+            .timeout(UPLOAD_TIMEOUT).build()?;
+        tracing::info!("API client → {}", base_url);
+        Ok(Self { base_url, http, token: std::sync::Arc::new(std::sync::RwLock::new(None)) })
+    }
+
+    pub fn base_url(&self) -> &str { &self.base_url }
+    pub fn set_token(&self, token: Option<String>) { *self.token.write().unwrap() = token; }
+    pub fn token_handle(&self) -> std::sync::Arc<std::sync::RwLock<Option<String>>> { self.token.clone() }
+
+    fn with_auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        if let Some(tok) = self.token.read().unwrap().as_ref() {
+            req.header("Authorization", format!("Bearer {}", tok))
+        } else { req }
+    }
+
+    fn check_unauthorized(resp: &reqwest::blocking::Response) -> Option<anyhow::Error> {
+        if resp.status().as_u16() == 401 { return Some(anyhow::Error::new(Unauthorized)); }
+        None
+    }
+
+    /// LEGACY: Upload 1 PDF (chưa dùng). Kept for backward compat.
+    pub fn upload_pdf(
+        &self,
+        flow: FlowType, folder_name: &str, carrier: Carrier,
+        tentative_invoice_no: &str, pdf_path: &Path,
+    ) -> Result<UploadResponse> {
+        let url = format!("{}/api/ecus/upload", self.base_url);
+        let file_name = pdf_path.file_name().map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file.pdf".into());
+        let file_bytes = std::fs::read(pdf_path).map_err(|e| anyhow!("Không đọc được PDF: {}", e))?;
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("flow", flow.as_str().to_string())
+            .text("folder_name", folder_name.to_string())
+            .text("carrier", carrier.as_str().to_string())
+            .text("tentative_invoice_no", tentative_invoice_no.to_string())
+            .part("file", reqwest::blocking::multipart::Part::bytes(file_bytes)
+                .file_name(file_name).mime_str("application/pdf")?);
+        let resp = self.with_auth(self.http.post(&url).timeout(UPLOAD_TIMEOUT).multipart(form))
+            .send().map_err(|e| anyhow!("Upload fail: {}", e))?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Backend HTTP {} - {}", resp.status(), resp.text().unwrap_or_default()));
+        }
+        Ok(resp.json().map_err(|e| anyhow!("Parse JSON lỗi: {}", e))?)
+    }
+
+    pub fn get_status(&self, invoice_no: &str) -> Result<StatusResponse> {
+        let url = format!("{}/api/ecus/status?inv={}", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT)).send()?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(resp.json()?)
+    }
+
+    pub fn get_data(&self, invoice_no: &str) -> Result<AiExtractData> {
+        let url = format!("{}/api/ecus/data?inv={}", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT)).send()?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(resp.json()?)
+    }
+
+    /// Patch 37.32: Upload batch multi-file-per-invoice.
+    ///
+    /// items[] JSON (mỗi item):
+    /// ```json
+    /// {
+    ///   "folderName": "...",
+    ///   "carrier": "DHL",
+    ///   "tentativeInvoiceNo": "B13770432",
+    ///   "maLoaiHinh": "E11",          // null cho EXPORT
+    ///   "files": [
+    ///     {"partName":"file_0_0","role":"SCI","fileName":"B13770432_SCI.pdf"},
+    ///     {"partName":"file_0_1","role":"AWB","fileName":"1266921773_AWB_...pdf"},
+    ///     {"partName":"file_0_2","role":"NOTICE","fileName":"TBHD_....docx"}
+    ///   ]
+    /// }
+    /// ```
+    ///
+    /// Form parts: file_{i}_{j} (i=index invoice, j=index file trong invoice).
+    pub fn upload_batch(&self, flow: FlowType, items: &[BatchItemMeta]) -> Result<BatchCreateResponse> {
+        let url = format!("{}/api/ecus/batch", self.base_url);
+
+        // Build items JSON
+        let items_json: Vec<serde_json::Value> = items.iter().enumerate().map(|(i, it)| {
+            let files: Vec<serde_json::Value> = it.files.iter().enumerate().map(|(j, bf)| {
+                let fname = bf.path.file_name().map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("inv_{}_{}", i, j));
+                serde_json::json!({
+                    "partName": format!("file_{}_{}", i, j),
+                    "role": bf.role.as_str(),
+                    "fileName": fname,
+                })
+            }).collect();
+            let mut obj = serde_json::json!({
+                "folderName": it.folder_name,
+                "carrier": it.carrier.as_str(),
+                "tentativeInvoiceNo": it.tentative_invoice_no,
+                "files": files,
+            });
+            if let Some(mlh) = &it.ma_loai_hinh {
+                obj["maLoaiHinh"] = serde_json::Value::String(mlh.clone());
+            }
+            // Backward compat: giữ `filePartName` = partName của file đầu tiên
+            if !it.files.is_empty() {
+                obj["filePartName"] = serde_json::Value::String(format!("file_{}_0", i));
+            }
+            obj
+        }).collect();
+        let items_text = serde_json::to_string(&items_json)?;
+
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("flow", flow.as_str().to_string())
+            .text("items", items_text);
+
+        for (i, it) in items.iter().enumerate() {
+            for (j, bf) in it.files.iter().enumerate() {
+                let bytes = std::fs::read(&bf.path)
+                    .map_err(|e| anyhow!("Không đọc được file {}: {}", bf.path.display(), e))?;
+                let fname = bf.path.file_name().map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("inv_{}_{}.bin", i, j));
+                let mime = guess_mime(&fname);
+                form = form.part(
+                    format!("file_{}_{}", i, j),
+                    reqwest::blocking::multipart::Part::bytes(bytes)
+                        .file_name(fname).mime_str(mime)?,
+                );
+            }
+        }
+
+        let resp = self.with_auth(self.http.post(&url).timeout(Duration::from_secs(300)).multipart(form))
+            .send().map_err(|e| anyhow!("Batch upload fail: {}", e))?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Backend HTTP {} - {}", resp.status(), resp.text().unwrap_or_default()));
+        }
+        Ok(resp.json()?)
+    }
+
+    pub fn get_batch(&self, batch_id: i64) -> Result<BatchDetailResponse> {
+        let url = format!("{}/api/ecus/batch/{}", self.base_url, batch_id);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT)).send()?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(resp.json()?)
+    }
+
+    pub fn delete_invoice(&self, invoice_no: &str) -> Result<()> {
+        let url = format!("{}/api/ecus/invoice/{}", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.delete(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Delete fail: {}", e))?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() {
+            let text = resp.text().unwrap_or_default();
+            return Err(anyhow!("HTTP: {}", text));
+        }
+        Ok(())
+    }
+
+    /// Patch 37.37: Hủy 1 Anthropic batch đang chạy (được proxy qua backend).
+    /// Backend sẽ POST /v1/messages/batches/{id}/cancel lên Anthropic +
+    /// mark invoice pending trong batch này thành error "Đã hủy".
+    pub fn cancel_batch(&self, batch_id: i64) -> Result<()> {
+        let url = format!("{}/api/ecus/batch/{}/cancel", self.base_url, batch_id);
+        let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Cancel fail: {}", e))?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() {
+            let txt = resp.text().unwrap_or_default();
+            return Err(anyhow!("Cancel HTTP: {}", txt));
+        }
+        Ok(())
+    }
+
+    pub fn reprocess(&self, invoice_no: &str) -> Result<()> {
+        let url = format!("{}/api/ecus/reprocess?inv={}", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT)).send()?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(())
+    }
+
+    pub fn ping(&self) -> bool {
+        let url = format!("{}/actuator/health", self.base_url);
+        self.http.get(&url).timeout(Duration::from_secs(3)).send()
+            .map(|r| r.status().is_success()).unwrap_or(false)
+    }
+}
+
+/// Convert ExtraFile (DB storage) → BatchFile (upload) for IMPORT.
+pub fn build_import_files(main_pdf: &Path, extras: &[ExtraFile]) -> Vec<BatchFile> {
+    let mut files = Vec::with_capacity(1 + extras.len());
+    files.push(BatchFile { role: FileRole::Sci, path: main_pdf.to_path_buf() });
+    for ef in extras {
+        files.push(BatchFile { role: ef.role, path: PathBuf::from(&ef.path) });
+    }
+    files
+}
+
+fn guess_mime(name: &str) -> &'static str {
+    let lc = name.to_lowercase();
+    if lc.ends_with(".pdf") { "application/pdf" }
+    else if lc.ends_with(".docx") { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    else if lc.ends_with(".doc") { "application/msword" }
+    else if lc.ends_with(".xlsx") { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    else { "application/octet-stream" }
+}
+
+fn urlencoding(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}

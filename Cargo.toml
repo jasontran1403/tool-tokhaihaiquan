@@ -1,0 +1,115 @@
+[package]
+name = "tokhai_tool"
+version = "0.3.0"
+edition = "2021"
+authors = ["Your Name"]
+description = "Tool Nhập tờ khai Hải quan - ECUS Automation"
+
+[features]
+default = []
+embed_font = []
+
+[dependencies]
+# GUI — bật CẢ glow (OpenGL) VÀ wgpu (DirectX/Vulkan).
+# App thử wgpu trước, fail thì tự fallback sang glow.
+eframe = { version = "0.28", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wgpu",
+    "persistence",
+] }
+egui = "0.28"
+# Patch 37: bỏ "all_loaders" — code chỉ dùng Column + TableBuilder,
+# all_loaders kéo theo image/svg decoders → ~5-8MB runtime không dùng.
+egui_extras = { version = "0.28", default-features = false, features = ["serde"] }
+
+# SQLite nhúng (bundled - không cần SQLite ngoài)
+rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
+
+# Cross-platform user data directory (xlsx local storage)
+dirs = "5"
+
+# Global hotkey (hoạt động cả khi app không focus)
+global-hotkey = "0.5"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Concurrency
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "1"
+
+# Patch 37.23: giải mã icon .ico cho cửa sổ runtime (eframe đã kéo image 0.25 sẵn
+# qua dependency tree nên không tốn thêm compile; chỉ bật đúng 2 decoder cần dùng).
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+# Mock data
+rand = "0.8"
+
+# Resource monitor (RAM/CPU/Disk/Network)
+# Patch 37: giữ default-features vì sysinfo 0.30 feature flags không ổn định
+# giữa versions; nếu muốn tiết kiệm RAM thêm, có thể test với default-features=false
+# và re-enable các feature cần. Tiết kiệm được ~2-3MB nhưng risk break build.
+sysinfo = "0.30"
+
+# Detect system theme (light/dark)
+dark-light = "1.1"
+
+# Native file dialog (chọn folder)
+rfd = { version = "0.14", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# Scan folder tree (list PDFs, xlsx files)
+walkdir = "2.5"
+
+# HTTP client (upload PDFs to backend)
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "multipart", "blocking", "rustls-tls",
+] }
+
+# Simple PDF text extraction (detect carrier UPS/DHL/FEDEX from PDF text)
+pdf-extract = "0.7"
+
+# URL building
+url = "2"
+
+# WebSocket client (sync). Handshake feature cần cho connect().
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+# Patch 37.59: ZIP read/write cho module xlsx_sanitize (xlsx = ZIP container).
+# default-features = false → bỏ bzip2/zstd (chỉ cần "deflate" cho xlsx) → giảm size.
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+
+# Windows-only deps: UI Automation cho ECUS + Win32 API
+[target.'cfg(windows)'.dependencies]
+uiautomation = "0.14"
+windows = { version = "0.56", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# ───── Profile tối ưu kích thước ─────
+[profile.release]
+opt-level = "z"        # tối ưu size thay vì speed
+lto = true             # link-time optimization
+codegen-units = 1
+strip = true           # strip debug symbols
+panic = "abort"        # bỏ unwinding → nhỏ hơn

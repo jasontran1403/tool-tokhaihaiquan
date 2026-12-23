@@ -1,0 +1,1000 @@
+//! Worker thread xử lý pipeline Invoice.
+//!
+//! Patch 37.32:
+//!  - batch_upload_phase() giờ GROUP invoices theo flow (EXPORT, IMPORT) và
+//!    gửi 2 batch riêng biệt (vì backend dùng prompt khác nhau cho mỗi flow).
+//!    Trước đây code chỉ gửi 1 flow, flow còn lại bị silent-skip → bug.
+//!  - Mỗi item giờ có nhiều file (SCI + AWB + NOTICE với IMPORT; 1 merged với EXPORT).
+
+use crate::api_client::{ApiClient, BatchFile, BatchItemMeta, build_import_files};
+use crate::db::Db;
+use crate::models::*;
+use crate::ws_client::{self, WsEvent};
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Default)]
+pub struct WsHub {
+    pending: Arc<Mutex<HashMap<i64, Sender<WsEvent>>>>,
+    buffered: Arc<Mutex<HashMap<i64, Vec<WsEvent>>>>,
+}
+
+impl WsHub {
+    pub fn subscribe_batch(&self, batch_id: i64) -> Receiver<WsEvent> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let buffered = self.buffered.lock().remove(&batch_id).unwrap_or_default();
+        for ev in buffered { let _ = tx.send(ev); }
+        self.pending.lock().insert(batch_id, tx);
+        rx
+    }
+    pub fn unsubscribe_batch(&self, batch_id: i64) { self.pending.lock().remove(&batch_id); }
+    pub fn deliver(&self, event: WsEvent) {
+        let Some(batch_id) = event.batch_id else {
+            tracing::debug!("WS event bỏ qua (không có batch_id): {}", event.event);
+            return;
+        };
+        let guard = self.pending.lock();
+        if let Some(tx) = guard.get(&batch_id) {
+            let _ = tx.send(event);
+        } else {
+            drop(guard);
+            let mut buf = self.buffered.lock();
+            let entry = buf.entry(batch_id).or_default();
+            if entry.len() < 50 { entry.push(event); }
+        }
+    }
+}
+
+pub struct Worker {
+    pub cmd_tx: Sender<WorkerCmd>,
+    pub msg_rx: Receiver<WorkerMsg>,
+    pub overlay: Arc<Mutex<OverlaySnapshot>>,
+    pub token_handle: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    pub stopped: Arc<AtomicBool>,
+    /// Patch 37.37: Batch_id của các JOB đang chạy trên Anthropic Batches API.
+    /// Insert khi upload_batch thành công, remove khi job_done hoặc timeout.
+    /// UI dùng để gửi cancel khi user bấm Ngưng.
+    pub active_batch_ids: Arc<Mutex<HashSet<i64>>>,
+}
+
+/// Patch 37.38: Kết quả của cancel action — UI dùng để log chính xác và refresh.
+pub struct CancelResult {
+    /// Số batch đã gửi lệnh cancel tới backend/Anthropic.
+    pub n_batches: usize,
+    /// Số invoice reset về "Chờ tạo tờ khai" (đã có ai_data_json).
+    pub n_reset_ready: usize,
+    /// Số invoice reset về "Chờ xử lý" (chưa có ai_data_json).
+    pub n_reset_uploaded: usize,
+}
+
+impl Worker {
+    /// Patch 37.38: Hủy tất cả batch Anthropic còn đang chạy + **reset local DB**.
+    ///
+    /// Vì khi user bấm Ngưng:
+    ///   - `stopped=true` → `wait_job_done_and_save` exit ngay, không đợi job_done
+    ///   - Backend sau đó broadcast job_done nhưng Rust đã unsubscribe → bị drop
+    ///   - Local DB vẫn giữ invoice ở status `ai_processing` → UI hiển thị "Đang xử lý data" vĩnh viễn
+    ///   → user phải bấm "Reset kẹt" bằng tay.
+    ///
+    /// Fix: Reset invoice LOCALLY dựa trên state của chính nó:
+    ///   - Có `ai_data_json`  → status=ready  ("Chờ tạo tờ khai")
+    ///   - Không có           → status=uploaded ("Chờ xử lý")
+    ///
+    /// Sau đó fire-and-forget POST cancel tới backend (để Anthropic ngừng charge).
+    pub fn cancel_active_batches(&self) -> CancelResult {
+        // Snapshot + clear active set (tránh race với worker thread)
+        let ids: Vec<i64> = {
+            let mut set = self.active_batch_ids.lock();
+            let v: Vec<i64> = set.iter().copied().collect();
+            set.clear();
+            v
+        };
+
+        // 1) Reset local DB NGAY (mở connection mới — WAL cho phép concurrent).
+        // Patch 37.39: LUÔN reset invoice ở queued/ai_processing, kể cả khi
+        // active_batch_ids rỗng (user bấm cancel trước khi batch đầu tiên submit,
+        // nhưng tool đã pre-queued invoices).
+        let (mut n_ready, mut n_uploaded) = (0usize, 0usize);
+        match Db::open() {
+            Ok(db) => {
+                match db.reset_in_progress_invoices() {
+                    Ok((r, u)) => { n_ready = r; n_uploaded = u; }
+                    Err(e) => tracing::warn!("Reset in-progress fail: {}", e),
+                }
+            }
+            Err(e) => tracing::warn!("Cancel: open DB fail: {}", e),
+        }
+
+        // Nếu không có batch nào live và cũng không reset gì → bỏ qua cancel HTTP
+        if ids.is_empty() && n_ready == 0 && n_uploaded == 0 {
+            return CancelResult { n_batches: 0, n_reset_ready: 0, n_reset_uploaded: 0 };
+        }
+        if ids.is_empty() {
+            // Có reset nhưng không có batch live → chỉ cần báo UI, không cần HTTP cancel
+            return CancelResult { n_batches: 0, n_reset_ready: n_ready, n_reset_uploaded: n_uploaded };
+        }
+
+        // 2) Fire-and-forget POST cancel tới backend (stop Anthropic billing).
+        // Log kết quả qua ui_log để user thấy trong UI log panel (không chỉ tracing stdout).
+        let token = self.token_handle.read().unwrap().clone();
+        let ids_for_http = ids.clone();
+        thread::Builder::new().name("cancel-batches".into()).spawn(move || {
+            let client = match ApiClient::new() {
+                Ok(c) => c,
+                Err(e) => {
+                    ui_log(LogLevel::Error, format!("Cancel HTTP init fail: {}", e));
+                    return;
+                }
+            };
+            client.set_token(token);
+            for id in ids_for_http {
+                match client.cancel_batch(id) {
+                    Ok(_) => ui_log(LogLevel::Success,
+                        format!("🛑 Backend đã nhận lệnh cancel JOB #{} (forward tới Anthropic)", id)),
+                    Err(e) => ui_log(LogLevel::Error,
+                        format!("❌ Cancel JOB #{} fail: {} — kiểm tra backend endpoint /api/ecus/batch/{{id}}/cancel có tồn tại không", id, e)),
+                }
+            }
+        }).ok();
+
+        CancelResult { n_batches: ids.len(), n_reset_ready: n_ready, n_reset_uploaded: n_uploaded }
+    }
+}
+
+pub fn spawn() -> Worker {
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<WorkerCmd>();
+    let (msg_tx, msg_rx) = crossbeam_channel::unbounded::<WorkerMsg>();
+    let _ = crate::models::UI_LOG_TX.set(msg_tx.clone());
+    let overlay: Arc<Mutex<OverlaySnapshot>> = Arc::new(Mutex::new(OverlaySnapshot::default()));
+    let token_handle: std::sync::Arc<std::sync::RwLock<Option<String>>> =
+        std::sync::Arc::new(std::sync::RwLock::new(None));
+    let stopped = Arc::new(AtomicBool::new(false));
+    // Patch 37.37: Shared set of active Anthropic batch_ids (cho cancel feature)
+    let active_batch_ids: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
+
+    let overlay_clone = overlay.clone();
+    let token_clone = token_handle.clone();
+    let stopped_clone = stopped.clone();
+    let active_clone = active_batch_ids.clone();
+    thread::Builder::new().name("worker".into())
+        .spawn(move || run_loop(cmd_rx, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone))
+        .expect("spawn worker");
+
+    Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids }
+}
+
+fn run_loop(
+    cmd_rx: Receiver<WorkerCmd>,
+    msg_tx: Sender<WorkerMsg>,
+    overlay: Arc<Mutex<OverlaySnapshot>>,
+    token_handle: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    active_batch_ids: Arc<Mutex<HashSet<i64>>>,
+) {
+    let db = match Db::open() {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("Worker: không mở được DB: {}", e) });
+            return;
+        }
+    };
+
+    let api = match ApiClient::new() {
+        Ok(a) => Some(a),
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("API client fail init: {} — sẽ dùng mock", e) });
+            None
+        }
+    };
+
+    let (ws_tx, ws_rx) = crossbeam_channel::unbounded::<WsEvent>();
+    if let Some(ref api) = api {
+        ws_client::spawn_ws_listener(api.base_url().to_string(), ws_tx);
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("📡 WS listener spawned → {}/api/ecus/ws", api.base_url()) });
+    }
+
+    let ws_hub = WsHub::default();
+    {
+        let msg_tx = msg_tx.clone();
+        let hub = ws_hub.clone();
+        thread::Builder::new().name("ws-handler".into()).spawn(move || {
+            while let Ok(ev) = ws_rx.recv() {
+                tracing::debug!("WS event: {:?}", ev);
+                match ev.event.as_str() {
+                    "job_progress" | "job_done" => {}
+                    _ => {
+                        let st = ev.status.clone().unwrap_or_default();
+                        let icon = match st.as_str() {
+                            "done" => "✅", "error" => "❌", "processing" => "🔄",
+                            _ => "📡",
+                        };
+                        let label = ev.invoice_no.clone().unwrap_or_else(|| {
+                            ev.batch_id.map(|b| format!("JOB#{}", b)).unwrap_or_else(|| "?".into())
+                        });
+                        let mut msg = format!("{} WS {} → {}", icon, label, st);
+                        if let Some(em) = &ev.message { msg.push_str(&format!(" ({})", em)); }
+                        let _ = msg_tx.send(WorkerMsg::Log {
+                            level: if st == "error" { LogLevel::Error } else { LogLevel::Info },
+                            message: msg,
+                        });
+                    }
+                }
+                let _ = msg_tx.send(WorkerMsg::AllChanged);
+                hub.deliver(ev);
+            }
+        }).ok();
+    }
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            WorkerCmd::AddFolders(flow, folders, overwrite) => {
+                handle_add_folders(&db, flow, folders, overwrite, &msg_tx);
+            }
+            WorkerCmd::Process(ids, force, skip_ecus, start_step) => {
+                if let Some(api_ref) = api.as_ref() {
+                    api_ref.set_token(token_handle.read().unwrap().clone());
+                }
+
+                // Patch 37.39: PRE-MARK tất cả invoice được chọn sang Queued NGAY lập tức
+                // (trước khi split theo flow). Đảm bảo UI hiển thị đồng loạt "Đang xử lý data"
+                // cho cả XK + NK, không phải chờ XK upload xong mới đến lượt NK.
+                // Flag force=true → cũng xoá ai_data_json để batch upload gửi lại lên AI.
+                match db.pre_queue_selected(&ids, force) {
+                    Ok(n) if n > 0 => {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                            message: format!("🟡 Đánh dấu {} invoice sang 'Đang xử lý data'", n) });
+                        let _ = msg_tx.send(WorkerMsg::AllChanged);
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("pre_queue_selected fail: {}", e),
+                }
+
+                // Patch 37.58: SUBMIT SONG SONG — thay vì tuần tự.
+                let (export_ids, import_ids) = split_ids_by_flow(&db, &ids);
+                let api_ref = api.as_ref();
+                std::thread::scope(|scope| {
+                    let export_handle = (!export_ids.is_empty()).then(|| {
+                        let msg_tx_t = msg_tx.clone();
+                        let ws_hub_t = ws_hub.clone();
+                        let stopped_t = stopped.clone();
+                        let active_batch_ids_t = active_batch_ids.clone();
+                        let ids_t = export_ids.clone();
+                        scope.spawn(move || {
+                            if stopped_t.load(Ordering::SeqCst) { return; }
+                            let _ = msg_tx_t.send(WorkerMsg::Log {
+                                level: LogLevel::Info,
+                                message: format!("🔀 Batch XUẤT khẩu: {} invoice (song song)", ids_t.len()),
+                            });
+                            match Db::open() {
+                                Ok(db_t) => run_upload_and_wait(&db_t, api_ref, &ws_hub_t, &ids_t, force,
+                                                                &msg_tx_t, &stopped_t, &active_batch_ids_t),
+                                Err(e) => { let _ = msg_tx_t.send(WorkerMsg::Log { level: LogLevel::Error,
+                                    message: format!("❌ Export thread mở DB fail: {}", e) }); }
+                            }
+                        })
+                    });
+                    let import_handle = (!import_ids.is_empty()).then(|| {
+                        let msg_tx_t = msg_tx.clone();
+                        let ws_hub_t = ws_hub.clone();
+                        let stopped_t = stopped.clone();
+                        let active_batch_ids_t = active_batch_ids.clone();
+                        let ids_t = import_ids.clone();
+                        scope.spawn(move || {
+                            if stopped_t.load(Ordering::SeqCst) { return; }
+                            let _ = msg_tx_t.send(WorkerMsg::Log {
+                                level: LogLevel::Info,
+                                message: format!("🔀 Batch NHẬP khẩu: {} invoice (song song)", ids_t.len()),
+                            });
+                            match Db::open() {
+                                Ok(db_t) => run_upload_and_wait(&db_t, api_ref, &ws_hub_t, &ids_t, force,
+                                                                &msg_tx_t, &stopped_t, &active_batch_ids_t),
+                                Err(e) => { let _ = msg_tx_t.send(WorkerMsg::Log { level: LogLevel::Error,
+                                    message: format!("❌ Import thread mở DB fail: {}", e) }); }
+                            }
+                        })
+                    });
+                    if let Some(h) = export_handle { let _ = h.join(); }
+                    if let Some(h) = import_handle { let _ = h.join(); }
+                });
+
+                // Stage C: ECUS automation (giữ nguyên — order xuất trước nhập sau đã có)
+                handle_ecus_stage(&db, ids, skip_ecus, start_step, &msg_tx, &overlay, &stopped);
+
+                // Patch 37.35: Báo cho UI biết toàn bộ pipeline đã xong (mọi batch AI + ECUS).
+                // UI set finished_at từ event này → auto-close modal sau 5s.
+                // Trước đây per-batch JobProgress.finished=true tự đóng popup → batch NK
+                // sau XK mất popup. Giờ chỉ event này mới đóng.
+                let _ = msg_tx.send(WorkerMsg::PipelineFinished);
+            }
+            WorkerCmd::StopAll => {
+                stopped.store(true, Ordering::SeqCst);
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: "Yêu cầu dừng tất cả job đang chạy".into() });
+            }
+            WorkerCmd::Delete(ids) => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: format!("Xoá {} invoice", ids.len()) });
+            }
+
+            // ───── Patch 37.63: Worker scheduler (30 min quét 1 lần) ─────
+            //
+            // Logic:
+            //   SchedulerStart → đặt scheduler_active=true, báo UI state=Sleeping{next}
+            //   SchedulerStop  → scheduler_active=false, báo UI state=Idle
+            //   SchedulerTick  → nếu active & chưa running & now >= next_scan_at → start JOB
+            //                    (JOB thật sẽ gắn sau khi API `/api/worker/pending` sẵn sàng)
+            //
+            // State hiện tại chỉ giữ trong closure qua static Mutex (đủ cho skeleton).
+            WorkerCmd::SchedulerStart => {
+                let mut st = SCHEDULER_STATE.lock();
+                st.active = true;
+                if !st.job_running {
+                    let next = app_next_half_hour_mark_unix();
+                    st.next_scan_at_unix = next;
+                    let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(
+                        WorkerScheduler::Sleeping { next_scan_at_unix: next }));
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                        message: format!("▶ Scheduler WORKER ARMED — scan tiếp theo lúc Unix {}", next) });
+                }
+            }
+            WorkerCmd::SchedulerStop => {
+                let mut st = SCHEDULER_STATE.lock();
+                st.active = false;
+                st.next_scan_at_unix = 0;
+                let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(WorkerScheduler::Idle));
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: "⏹ Scheduler WORKER STOP".into() });
+            }
+            WorkerCmd::SchedulerTick => {
+                let (active, job_running, next_at) = {
+                    let st = SCHEDULER_STATE.lock();
+                    (st.active, st.job_running, st.next_scan_at_unix)
+                };
+                if !active || job_running { continue; }
+                let now = chrono::Utc::now().timestamp();
+                if now < next_at { continue; } // chưa tới mốc
+                // Đã tới mốc → start JOB
+                {
+                    let mut st = SCHEDULER_STATE.lock();
+                    st.job_running = true;
+                }
+                let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(WorkerScheduler::Running));
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: "🔎 Scheduler scan START — tìm invoice chưa xử lý...".into() });
+
+                // SKELETON: scan DB local invoice status = uploaded
+                // (phase sau: thay bằng call `/api/worker/pending` lấy invoice của MỌI user)
+                let rows = db.list_all_rows().unwrap_or_default();
+                let xk = rows.iter().filter(|r|
+                    r.flow == FlowType::Export
+                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
+                    && r.cross_warning.is_none()
+                ).count();
+                let nk = rows.iter().filter(|r|
+                    r.flow == FlowType::Import
+                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
+                    && r.cross_warning.is_none()
+                ).count();
+                let warn_skip = rows.iter().filter(|r|
+                    r.status == InvoiceStatus::Warning || r.cross_warning.is_some()
+                ).count();
+                let _ = msg_tx.send(WorkerMsg::SchedulerScanned {
+                    xk, nk, warning_skipped: warn_skip,
+                });
+
+                // Phase sau: nếu có invoice → compose ids rồi gọi lại
+                // handle_add_folders + run_upload_and_wait + handle_ecus_stage như WorkerCmd::Process.
+                // Skeleton: chỉ log và chờ.
+                let total = xk + nk;
+                if total > 0 {
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                        message: format!(
+                            "⚙ SKELETON: scheduler sẽ xử lý {} invoice ({} XK + {} NK). \
+                             Logic batch AI + ECUS sẽ gắn ở patch tiếp theo.",
+                            total, xk, nk
+                        )});
+                } else {
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                        message: "Không có invoice mới cần xử lý.".into() });
+                }
+
+                // Giả lập JOB xong ngay (phase sau: đặt ở cuối run_upload_and_wait + handle_ecus_stage)
+                finish_scheduler_job(&msg_tx);
+            }
+        }
+    }
+}
+
+// ───── Patch 37.63: Scheduler state (static) ─────
+
+struct SchedulerState {
+    /// True khi user đã bấm Start và CHƯA Stop.
+    active: bool,
+    /// True khi JOB (scan + AI + ECUS) đang chạy — không nhận JOB mới.
+    job_running: bool,
+    /// Unix timestamp của mốc 30 phút tiếp theo sẽ scan.
+    next_scan_at_unix: i64,
+}
+
+static SCHEDULER_STATE: parking_lot::Mutex<SchedulerState> =
+    parking_lot::Mutex::new(SchedulerState {
+        active: false,
+        job_running: false,
+        next_scan_at_unix: 0,
+    });
+
+/// Gọi khi JOB (scan + AI + ECUS) đã xong — quay lại Sleeping tới mốc 30 phút kế tiếp.
+fn finish_scheduler_job(msg_tx: &Sender<WorkerMsg>) {
+    let active = {
+        let mut st = SCHEDULER_STATE.lock();
+        st.job_running = false;
+        if !st.active {
+            // User đã Stop trong lúc JOB chạy → về Idle, không đặt next
+            let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(WorkerScheduler::Idle));
+            return;
+        }
+        let next = app_next_half_hour_mark_unix();
+        st.next_scan_at_unix = next;
+        st.active
+    };
+    if active {
+        let next_at = SCHEDULER_STATE.lock().next_scan_at_unix;
+        let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(
+            WorkerScheduler::Sleeping { next_scan_at_unix: next_at }));
+    }
+}
+
+/// Mốc 30 phút tiếp theo (tròn phút) — giống logic trong app.rs nhưng copy để tránh
+/// phụ thuộc chéo worker → app.
+fn app_next_half_hour_mark_unix() -> i64 {
+    use chrono::{Timelike, Datelike, TimeZone};
+    let now = chrono::Local::now();
+    let min = now.minute();
+    let target_min: i64 = if min < 30 { 30 } else { 60 };
+    let base = chrono::Local
+        .with_ymd_and_hms(now.year(), now.month(), now.day(), now.hour(), 0, 0)
+        .single()
+        .unwrap_or(now);
+    let next = base + chrono::Duration::minutes(target_min);
+    next.timestamp()
+}
+
+/// Patch 37.32: Split IDs theo flow (preserve order trong từng group).
+fn split_ids_by_flow(db: &Db, ids: &[i64]) -> (Vec<i64>, Vec<i64>) {
+    let mut export = Vec::new();
+    let mut import = Vec::new();
+    for id in ids {
+        if let Ok(Some(inv)) = db.get_invoice(*id) {
+            match inv.flow {
+                FlowType::Export => export.push(*id),
+                FlowType::Import => import.push(*id),
+            }
+        }
+    }
+    (export, import)
+}
+
+/// Helper: upload 1 batch (của 1 flow duy nhất) + chờ job_done.
+/// Patch 37.37: Track batch_id vào `active_batch_ids` để UI có thể gửi cancel.
+fn run_upload_and_wait(
+    db: &Db,
+    api: Option<&ApiClient>,
+    ws_hub: &WsHub,
+    ids: &[i64],
+    force: bool,
+    msg_tx: &Sender<WorkerMsg>,
+    stopped: &Arc<AtomicBool>,
+    active_batch_ids: &Arc<Mutex<HashSet<i64>>>,
+) {
+    let batch_id: Option<i64> = if let Some(api_ref) = api {
+        batch_upload_phase(db, api_ref, ids, force, msg_tx).ok().flatten()
+    } else { None };
+
+    if let Some(bid) = batch_id {
+        active_batch_ids.lock().insert(bid);
+        wait_job_done_and_save(ws_hub, bid, db, msg_tx, stopped);
+        active_batch_ids.lock().remove(&bid);
+    }
+}
+
+/// Gom invoice chưa có AI data vào 1 batch (CÙNG FLOW), upload lên backend.
+/// Trả về Some(batch_id) nếu đã submit thành công.
+fn batch_upload_phase(
+    db: &Db,
+    api: &ApiClient,
+    ids: &[i64],
+    force: bool,
+    msg_tx: &Sender<WorkerMsg>,
+) -> Result<Option<i64>> {
+    let mut items: Vec<BatchItemMeta> = Vec::new();
+    let mut item_ids: Vec<i64> = Vec::new();
+    let mut flow_opt: Option<FlowType> = None;
+
+    for id in ids {
+        let inv = match db.get_invoice(*id) {
+            Ok(Some(i)) => i, _ => continue,
+        };
+
+        if db.has_cross_warning(inv.id).unwrap_or(false) {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("⛔ Bỏ qua {} (có cross-user warning)", inv.invoice_no) });
+            continue;
+        }
+        if inv.ai_data_json.is_some() && !force { continue; }
+        if force && inv.ai_data_json.is_some() { let _ = db.reset_to_uploaded(inv.id); }
+
+        if let Some(f) = flow_opt {
+            if f != inv.flow {
+                // Assert không xảy ra vì caller đã split by flow
+                tracing::warn!("batch_upload_phase got mixed flows: {:?} vs {:?}", f, inv.flow);
+                continue;
+            }
+        } else { flow_opt = Some(inv.flow); }
+
+        // Patch 37.32: Build files list per flow
+        let files = match inv.flow {
+            FlowType::Export => {
+                vec![BatchFile {
+                    role: FileRole::Sci,
+                    path: PathBuf::from(&inv.pdf_path),
+                }]
+            }
+            FlowType::Import => {
+                build_import_files(&PathBuf::from(&inv.pdf_path), &inv.extra_files)
+            }
+        };
+
+        items.push(BatchItemMeta {
+            folder_name: inv.folder_name.clone(),
+            carrier: inv.carrier,
+            tentative_invoice_no: inv.invoice_no.clone(),
+            files,
+            ma_loai_hinh: inv.ma_loai_hinh.clone(),
+        });
+        item_ids.push(inv.id);
+
+        let _ = db.set_status(inv.id, InvoiceStatus::Queued, Some("batch_upload"), Some(5.0), None);
+        let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+    }
+
+    if items.is_empty() { return Ok(None); }
+    let flow = flow_opt.unwrap_or(FlowType::Export);
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+        message: format!("📦 Batch upload {} invoice ({}) lên backend → Anthropic Batches API",
+                         items.len(), flow.as_str()) });
+
+    let mut returned_batch_id: Option<i64> = None;
+    match api.upload_batch(flow, &items) {
+        Ok(resp) => {
+            if resp.success {
+                returned_batch_id = resp.batch_id;
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                    message: format!("✓ JOB #{} đã submit ({} invoice){}",
+                        resp.batch_id.unwrap_or(0),
+                        resp.invoice_count.unwrap_or(0),
+                        resp.skipped.as_ref().filter(|s| !s.is_empty())
+                            .map(|s| format!(", skipped: {}", s.join(", "))).unwrap_or_default()) });
+                for w in &resp.warnings {
+                    let _ = db.set_cross_warning(&w.invoice_no, &w.message);
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                        message: format!("🚨 CẢNH BÁO: Invoice #{} {} — SẼ KHÔNG cho xử lý",
+                                         w.invoice_no, w.message) });
+                }
+                let warning_invs: std::collections::HashSet<String> =
+                    resp.warnings.iter().map(|w| w.invoice_no.clone()).collect();
+                for id in &item_ids {
+                    if let Ok(Some(inv)) = db.get_invoice(*id) {
+                        if warning_invs.contains(&inv.invoice_no) { continue; }
+                    }
+                    let _ = db.set_status(*id, InvoiceStatus::AiProcessing,
+                        Some("batch_processing"), Some(30.0), None);
+                    let _ = msg_tx.send(WorkerMsg::InvoiceChanged(*id));
+                }
+            } else {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                    message: format!("❌ Batch upload fail: {}", resp.message.unwrap_or_default()) });
+            }
+        }
+        Err(e) => {
+            if e.downcast_ref::<crate::api_client::Unauthorized>().is_some() {
+                let _ = msg_tx.send(WorkerMsg::SessionExpired);
+                return Ok(None);
+            }
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ Batch upload lỗi: {}", e) });
+        }
+    }
+
+    if let Some(bid) = returned_batch_id {
+        for id in &item_ids { let _ = db.set_batch_id(*id, bid); }
+    }
+    Ok(returned_batch_id)
+}
+
+fn persist_invoice_files(
+    invoice_no: &str,
+    pdf_src: &str,
+    xlsx_src: Option<&str>,
+    extras_src: &[ExtraFile],
+) -> (Option<String>, Option<String>, Vec<ExtraFile>) {
+    let base_dir = dirs::data_local_dir()
+        .map(|p| p.join("tokhai_tool").join("assets").join(invoice_no));
+    let Some(dir) = base_dir else {
+        tracing::warn!("Không xác định được local data dir");
+        return (None, None, Vec::new());
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("Không tạo được storage dir {}: {}", dir.display(), e);
+        return (None, None, Vec::new());
+    }
+
+    let copy_one = |src_str: &str| -> Option<String> {
+        let src = std::path::Path::new(src_str);
+        let fname = src.file_name().map(|s| s.to_os_string())
+            .unwrap_or_else(|| format!("{}.bin", invoice_no).into());
+        let dst = dir.join(&fname);
+        match std::fs::copy(src, &dst) {
+            Ok(_) => Some(dst.to_string_lossy().to_string()),
+            Err(e) => { tracing::warn!("Copy {} fail: {}", src_str, e); None }
+        }
+    };
+
+    let pdf_dst = copy_one(pdf_src);
+    let xlsx_dst = xlsx_src.and_then(|s| copy_one(s));
+    let extras_dst: Vec<ExtraFile> = extras_src.iter().filter_map(|ef| {
+        copy_one(&ef.path).map(|p| ExtraFile { role: ef.role, path: p })
+    }).collect();
+
+    (pdf_dst, xlsx_dst, extras_dst)
+}
+
+fn handle_add_folders(
+    db: &Db,
+    flow: FlowType,
+    folders: Vec<ScannedFolder>,
+    overwrite_duplicates: bool,
+    msg_tx: &Sender<WorkerMsg>,
+) {
+    let mut n_added = 0usize;
+    let mut n_dup = 0usize;
+    let mut n_overwritten = 0usize;
+
+    for f in folders {
+        match db.folder_exists(&f.folder_path) {
+            Ok(Some(_)) => {
+                if overwrite_duplicates {
+                    if let Err(e) = db.delete_by_folder_path(&f.folder_path) {
+                        tracing::warn!("delete_by_folder_path fail: {}", e);
+                        n_dup += 1;
+                        continue;
+                    }
+                    if let Some(base) = dirs::data_local_dir() {
+                        let cache_dir = base.join("tokhai_tool").join("assets")
+                            .join(&f.tentative_invoice_no);
+                        let _ = std::fs::remove_dir_all(&cache_dir);
+                    }
+                    n_overwritten += 1;
+                } else { n_dup += 1; continue; }
+            }
+            Ok(None) => {}
+            Err(e) => { tracing::warn!("folder_exists fail: {}", e); }
+        }
+
+        let (persisted_pdf, persisted_xlsx, persisted_extras) =
+            persist_invoice_files(&f.tentative_invoice_no, &f.pdf_path,
+                                  f.xlsx_path.as_deref(), &f.extra_files);
+
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let inv = Invoice {
+            id: 0, flow,
+            invoice_no: f.tentative_invoice_no.clone(),
+            folder_name: f.folder_name.clone(),
+            folder_path: f.folder_path.clone(),
+            pdf_path: persisted_pdf.unwrap_or_else(|| f.pdf_path.clone()),
+            xlsx_path: persisted_xlsx.or_else(|| f.xlsx_path.clone()),
+            carrier: f.carrier,
+            status: InvoiceStatus::Uploaded,
+            split_count: None,
+            ai_data_json: None,
+            error_message: None,
+            current_step: None,
+            progress_pct: None,
+            created_at: now.clone(), updated_at: now, done_at: None,
+            extra_files: if persisted_extras.is_empty() { f.extra_files.clone() } else { persisted_extras },
+            ma_loai_hinh: f.ma_loai_hinh.clone(),
+            so_to_khai: None, // Patch 37.62: khởi tạo rỗng, ECUS cấp sau Click Ghi
+        };
+
+        match db.insert_invoice(&inv) {
+            Ok(_id) => n_added += 1,
+            Err(e) => { tracing::warn!("insert_invoice fail: {}", e); }
+        }
+    }
+
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+        message: format!("📁 Thêm {} mới, ghi đè {}, bỏ qua trùng {}",
+                         n_added - n_overwritten, n_overwritten, n_dup) });
+    let _ = msg_tx.send(WorkerMsg::AllChanged);
+}
+
+fn wait_job_done_and_save(
+    ws_hub: &WsHub,
+    batch_id: i64,
+    db: &Db,
+    msg_tx: &Sender<WorkerMsg>,
+    stopped: &Arc<AtomicBool>,
+) {
+    let rx = ws_hub.subscribe_batch(batch_id);
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+        message: format!("⏳ Subscribe JOB #{} — chờ Anthropic Batches API", batch_id) });
+
+    struct Guard<'a> { hub: &'a WsHub, bid: i64 }
+    impl Drop for Guard<'_> { fn drop(&mut self) { self.hub.unsubscribe_batch(self.bid); } }
+    let _guard = Guard { hub: ws_hub, bid: batch_id };
+
+    // Patch 37.36: Chỉ log 1 dòng khi chuyển stage (submitted → in_progress).
+    // Bỏ log X/Y done vì Anthropic Batches API trả toàn bộ 1 lúc, các giá trị X/Y
+    // luôn là 0/N trong lúc chờ → log spam không có giá trị.
+    let mut last_logged_stage: Option<String> = None;
+
+    loop {
+        if stopped.load(Ordering::SeqCst) { return; }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ JOB #{} timeout 15 phút", batch_id) });
+            return;
+        }
+
+        match rx.recv_timeout(remaining.min(Duration::from_secs(30))) {
+            Ok(ev) => match ev.event.as_str() {
+                "job_progress" => {
+                    let stage = ev.stage.as_deref().unwrap_or("?").to_string();
+                    let done = ev.succeeded.unwrap_or(0);
+                    let err = ev.errored.unwrap_or(0);
+                    let total = ev.total.unwrap_or(0);
+                    // Forward cho UI modal (modal dùng stage + total để hiển thị label)
+                    let _ = msg_tx.send(WorkerMsg::JobProgress {
+                        batch_id, stage: stage.clone(),
+                        succeeded: done, errored: err, total, finished: false,
+                    });
+                    // Patch 37.36: Chỉ log khi stage thực sự chuyển, bỏ X/Y done spam
+                    if last_logged_stage.as_deref() != Some(stage.as_str()) {
+                        last_logged_stage = Some(stage.clone());
+                        let msg = match stage.as_str() {
+                            "submitted" => format!("📤 JOB #{} đã gửi, chờ Anthropic xử lý", batch_id),
+                            "in_progress" => format!("⏳ JOB #{} Anthropic đang đọc PDF", batch_id),
+                            _ => format!("📊 JOB #{} stage: {}", batch_id, stage),
+                        };
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info, message: msg });
+                    }
+                }
+                "job_done" => {
+                    let invoices = ev.invoices.unwrap_or_default();
+                    let total = invoices.len();
+                    let mut n_done = 0usize;
+                    let mut n_err = 0usize;
+                    for inv in invoices {
+                        match inv.status.as_str() {
+                            "done" => {
+                                if let Some(data) = inv.data {
+                                    if let Ok(json) = serde_json::to_string(&data) {
+                                        let _ = db.set_ai_data_by_invoice_no(&inv.invoice_no, &json);
+                                        n_done += 1;
+                                    }
+                                }
+                            }
+                            "error" => {
+                                let msg = inv.message.unwrap_or_else(|| "Unknown error".into());
+                                let _ = db.set_error_by_invoice_no(&inv.invoice_no, &msg);
+                                n_err += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = msg_tx.send(WorkerMsg::AllChanged);
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                        message: format!("✅ JOB #{} DONE — {} thành công, {} lỗi (tổng {})",
+                                         batch_id, n_done, n_err, total) });
+                    let _ = msg_tx.send(WorkerMsg::JobProgress {
+                        batch_id, stage: "done".into(),
+                        succeeded: n_done as i32, errored: n_err as i32,
+                        total: total as i32, finished: true,
+                    });
+                    return;
+                }
+                _ => continue,
+            },
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+fn handle_ecus_stage(
+    db: &Db,
+    ids: Vec<i64>,
+    skip_ecus: bool,
+    start_step: crate::models::EcusStartStep,
+    msg_tx: &Sender<WorkerMsg>,
+    overlay: &Arc<Mutex<OverlaySnapshot>>,
+    stopped: &Arc<AtomicBool>,
+) {
+    let ids: Vec<i64> = {
+        let mut ranked: Vec<(i64, u8)> = ids.iter().map(|id| {
+            let rank = match db.get_invoice(*id) {
+                Ok(Some(inv)) if inv.flow == FlowType::Export => 0u8,
+                Ok(Some(_)) => 1u8,
+                _ => 2u8,
+            };
+            (*id, rank)
+        }).collect();
+        ranked.sort_by_key(|(_, r)| *r);
+        let order: Vec<i64> = ranked.into_iter().map(|(id, _)| id).collect();
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("[queue] Group theo flow (xuất trước, nhập sau): {:?}", order) });
+        order
+    };
+
+    let total = ids.len();
+    overlay.lock().total = total;
+    overlay.lock().done = 0;
+
+    {
+        let dummy = ActiveJob {
+            invoice_no: String::new(),
+            stage: JobStage::EcusAutomation,
+            progress_pct: None,
+            message: Some("Khởi tạo pipeline...".into()),
+        };
+        overlay.lock().active_jobs = vec![dummy.clone()];
+        let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![dummy]));
+    }
+
+    for (idx, id) in ids.iter().enumerate() {
+        if stopped.load(Ordering::SeqCst) {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: "⏸ Dừng pipeline xử lý".into() });
+            break;
+        }
+
+        let inv = match db.get_invoice(*id) {
+            Ok(Some(i)) => i, _ => continue,
+        };
+        if db.has_cross_warning(inv.id).unwrap_or(false) { continue; }
+        if inv.ai_data_json.is_none() {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("⏭ Bỏ qua {} (chưa có AI data)", inv.invoice_no) });
+            continue;
+        }
+
+        if skip_ecus {
+            let _ = db.set_status(inv.id, InvoiceStatus::Ready,
+                Some("ai_done_skip_ecus"), Some(100.0), None);
+            let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+            overlay.lock().done = idx + 1;
+            continue;
+        }
+
+        let _ = db.set_status(inv.id, InvoiceStatus::EcusProcessing,
+            Some("ecus_open_form"), Some(70.0), None);
+        let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+
+        let step_total_estimate: usize = if inv.flow == FlowType::Export { 17 } else { 10 };
+        let _ = msg_tx.send(WorkerMsg::EcusProgress {
+            invoice_no: inv.invoice_no.clone(), idx: idx + 1, total,
+            step: "Mở form ECUS".into(), step_idx: 0,
+            step_total: step_total_estimate, step_data: String::new(),
+        });
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("▶ [{}/{}] ECUS automation: {}", idx + 1, total, inv.invoice_no) });
+
+        let ai_data: crate::api_client::AiExtractData = match &inv.ai_data_json {
+            Some(json) => match serde_json::from_str(json) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
+                        Some(&format!("Parse AI data lỗi: {}", e)));
+                    let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+                    continue;
+                }
+            },
+            None => continue,
+        };
+
+        let xlsx_path_opt = inv.xlsx_path.clone().map(std::path::PathBuf::from);
+        if inv.flow == FlowType::Export && xlsx_path_opt.is_none() {
+            let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
+                Some("Thiếu xlsx HANG XUAT"));
+            let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+            continue;
+        }
+
+        let final_action = {
+            let mut next_flow: Option<FlowType> = None;
+            for next_id in ids.iter().skip(idx + 1) {
+                if let Ok(Some(ni)) = db.get_invoice(*next_id) {
+                    if ni.ai_data_json.is_some() && !db.has_cross_warning(ni.id).unwrap_or(false) {
+                        next_flow = Some(ni.flow);
+                        break;
+                    }
+                }
+            }
+            match next_flow {
+                None => FinalAction::CloseForm,
+                Some(nf) if nf == inv.flow => FinalAction::NewDeclaration,
+                Some(nf) => FinalAction::SwitchFlow(nf),
+            }
+        };
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("  [queue] Final action sau invoice này: {:?}", final_action) });
+
+        let msg_tx_c = msg_tx.clone();
+        let inv_no_c = inv.invoice_no.clone();
+        let total_c = total;
+        let idx_c = idx + 1;
+        let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_counter_c = step_counter.clone();
+        let progress_cb = move |step: &str, pct: f32| {
+            let s_idx = step_counter_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let (step_name, step_data) = if let Some(eq_pos) = step.find(" = ") {
+                (step[..eq_pos].to_string(), step[eq_pos + 3..].to_string())
+            } else {
+                (step.to_string(), String::new())
+            };
+            let _ = msg_tx_c.send(WorkerMsg::Log { level: LogLevel::Info,
+                message: format!("  [ECUS] {} ({:.0}%)", step, pct) });
+            let _ = msg_tx_c.send(WorkerMsg::EcusProgress {
+                invoice_no: inv_no_c.clone(), idx: idx_c, total: total_c,
+                step: step_name, step_idx: s_idx,
+                step_total: step_total_estimate, step_data,
+            });
+        };
+
+        match crate::automation::run(inv.flow, &ai_data, xlsx_path_opt.as_deref(),
+                                      start_step, final_action, stopped.clone(), progress_cb) {
+            Ok(result) => {
+                // Patch 37.62: lưu STT (nếu đọc được) trước khi set status Done,
+                // để UI reload invoice với so_to_khai.
+                if let Some(ref stt) = result.so_to_khai {
+                    if let Err(e) = db.set_so_to_khai(inv.id, stt) {
+                        tracing::warn!("set_so_to_khai fail: {}", e);
+                    }
+                }
+                let _ = db.set_status(inv.id, InvoiceStatus::Done,
+                    Some("save_draft"), Some(100.0), None);
+                let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+                let stt_suffix = result.so_to_khai
+                    .as_ref()
+                    .map(|s| format!(" (STT #{})", s))
+                    .unwrap_or_default();
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                    message: format!("✅ Tạo tờ khai HQ cho {} xong{}", inv.invoice_no, stt_suffix) });
+                overlay.lock().done = idx + 1;
+            }
+            Err(e) => {
+                let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
+                    Some(&e.to_string()));
+                let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                    message: format!("❌ {} lỗi ECUS: {}", inv.invoice_no, e) });
+            }
+        }
+    }
+
+    overlay.lock().active_jobs.clear();
+    let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![]));
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+        message: "──── Kết thúc đợt xử lý ────".into() });
+}

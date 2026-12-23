@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+tokhai.db
+tokhai.db-journal
+tokhai.log
+*.log
+assets/font.ttf
+assets/icon.ico
+
