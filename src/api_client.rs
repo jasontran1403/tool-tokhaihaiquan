@@ -528,6 +528,18 @@ impl ApiClient {
         Ok((d.deleted, d.skipped))
     }
 
+    /// Patch 37.63.13: WORKER fetch tất cả invoice trên backend (cross-user) để sync local.
+    pub fn worker_get_all_invoices(&self) -> Result<Vec<UserInvoiceRow>> {
+        let url = format!("{}/api/worker/invoices/all", self.base_url);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<Vec<UserInvoiceRow>> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
+    }
+
     /// Patch 37.63.7: WORKER tool POST progress ECUS automation lên backend
     /// → backend broadcast WS → USER tool realtime update.
     /// Fire-and-forget: lỗi chỉ log, không panic (progress không critical).

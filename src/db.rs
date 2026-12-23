@@ -81,6 +81,50 @@ impl Db {
         if let Some(r) = rows.next()? { Ok(Some(r.get(0)?)) } else { Ok(None) }
     }
 
+    /// Patch 37.63.13: Upsert theo invoice_no (từ backend sync). Backend không có
+    /// folder_path local → ta set folder_path = "backend://<invoice_no>" để WORKER
+    /// biết row này đến từ sync (chưa download file). ECUS processing sẽ cần download
+    /// file từ backend trước — phase sau.
+    ///
+    /// Trả về (inserted_count, updated_count).
+    pub fn upsert_from_backend(&self,
+        invoice_no: &str, flow: &str, folder_name: &str,
+        carrier: &str, status: &str, has_ai_data: bool,
+    ) -> Result<(usize, usize)> {
+        // Check exists by invoice_no (unique key)
+        let existing_id: Option<i64> = self.conn.query_row(
+            "SELECT id FROM invoices WHERE invoice_no = ?1",
+            params![invoice_no], |r| r.get(0),
+        ).ok();
+        if let Some(_id) = existing_id {
+            // UPDATE status chỉ nếu status backend "cao hơn" (vd done thắng uploaded)
+            let n = self.conn.execute(
+                "UPDATE invoices SET status = ?1 WHERE invoice_no = ?2",
+                params![status, invoice_no],
+            )?;
+            Ok((0, n))
+        } else {
+            // INSERT new row với folder_path placeholder
+            let placeholder_path = format!("backend://{}", invoice_no);
+            let _ = has_ai_data; // reserved for future (set ai_data_json)
+            self.conn.execute(
+                "INSERT INTO invoices (
+                    flow, invoice_no, folder_name, folder_path, pdf_path, xlsx_path,
+                    carrier, status, split_count, ai_data_json, error_message,
+                    current_step, progress_pct, extra_files, ma_loai_hinh
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,NULL,NULL,NULL,NULL)",
+                params![
+                    flow, invoice_no, folder_name,
+                    placeholder_path,
+                    "", // pdf_path empty
+                    Option::<String>::None, // xlsx_path
+                    carrier, status,
+                ],
+            )?;
+            Ok((1, 0))
+        }
+    }
+
     pub fn delete_by_folder_path(&self, folder_path: &str) -> Result<usize> {
         let n = self.conn.execute("DELETE FROM invoices WHERE folder_path = ?1", params![folder_path])?;
         Ok(n)

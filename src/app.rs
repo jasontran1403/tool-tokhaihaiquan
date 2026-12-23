@@ -334,6 +334,8 @@ impl ToKhaiApp {
         app.refresh_ui_role_from_auth();
         // Patch 37.63: fetch notifications + invoice state 1 lần lúc tool mở lên
         app.sync_user_state_once();
+        // Patch 37.63.13: nếu role WORKER → sync từ backend luôn
+        app.sync_worker_state_once();
 
         // Validate saved auth
         if let Some(saved) = app.auth.clone() {
@@ -827,6 +829,52 @@ impl ToKhaiApp {
         self.last_user_sync_at = Some(std::time::Instant::now());
     }
 
+    /// Patch 37.63.13: WORKER fetch all backend invoices → upsert local SQLite.
+    /// Gọi: sau login (nếu role=WORKER) + mỗi khi nhận WS NewUpload event.
+    pub fn sync_worker_state_once(&mut self) {
+        if self.ui_role != UiRole::Worker { return; }
+        let Some(auth) = self.auth.clone() else { return; };
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a, Err(e) => {
+                self.push_log(LogLevel::Warn, format!("ApiClient init fail: {}", e));
+                return;
+            }
+        };
+        api.set_token(Some(auth.token.clone()));
+        match api.worker_get_all_invoices() {
+            Ok(list) => {
+                let mut inserted = 0usize;
+                let mut updated = 0usize;
+                for row in &list {
+                    let carrier = row.carrier.as_deref().unwrap_or("N/A");
+                    match self.db.upsert_from_backend(
+                        &row.invoice_no, &row.flow, &row.folder_name,
+                        carrier, &row.status, row.has_ai_data,
+                    ) {
+                        Ok((i, u)) => { inserted += i; updated += u; }
+                        Err(e) => tracing::warn!("upsert fail {}: {}", row.invoice_no, e),
+                    }
+                }
+                if inserted > 0 || updated > 0 {
+                    self.push_log(LogLevel::Info, format!(
+                        "🔄 WORKER sync từ backend: +{} mới, {} cập nhật (tổng {} invoice)",
+                        inserted, updated, list.len()
+                    ));
+                    self.reload_rows();
+                } else if list.is_empty() {
+                    tracing::debug!("worker sync: backend 0 invoice");
+                } else {
+                    tracing::debug!("worker sync: không có thay đổi");
+                }
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!(
+                    "Fetch worker invoices fail: {}", e
+                ));
+            }
+        }
+    }
+
     /// Patch 37.63.2: USER role — convert server_invoices → InvoiceRow để render chung.
     pub fn user_rows_from_server(&self) -> Vec<InvoiceRow> {
         self.server_invoices.iter().map(|s| {
@@ -1066,6 +1114,8 @@ impl ToKhaiApp {
                                 "📨 USER#{} upload {} file '{}' ({})",
                                 owner_id, count, folder_name, flow
                             ));
+                            // Patch 37.63.13: fetch backend + upsert → UI hiện ngay
+                            self.sync_worker_state_once();
                         }
                         _ => {} // USER khác hoặc Admin: bỏ qua
                     }
@@ -3627,6 +3677,8 @@ impl eframe::App for ToKhaiApp {
                 self.refresh_ui_role_from_auth();
                 // Patch 37.63: fetch notifications + state ngay sau login
                 self.sync_user_state_once();
+                // Patch 37.63.13: nếu role WORKER → fetch backend invoices + upsert local
+                self.sync_worker_state_once();
             }
             return;
         }
