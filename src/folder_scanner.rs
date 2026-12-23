@@ -62,6 +62,25 @@ fn is_junk_file(name_lc: &str) -> bool {
         || name_lc.starts_with("~$") || name_lc.ends_with(".tmp") || name_lc.starts_with(".")
 }
 
+/// Patch 37.63.4: Strip dấu tiếng Việt + lowercase để match tên file lộn xộn.
+/// "Thông báo hàng đến" → "thong bao hang den", "TBHĐ" → "tbhd".
+pub fn normalize_vn(s: &str) -> String {
+    s.chars().map(|c| match c {
+        'à'|'á'|'ả'|'ã'|'ạ'|'ă'|'ằ'|'ắ'|'ẳ'|'ẵ'|'ặ'|'â'|'ầ'|'ấ'|'ẩ'|'ẫ'|'ậ'
+        |'À'|'Á'|'Ả'|'Ã'|'Ạ'|'Ă'|'Ằ'|'Ắ'|'Ẳ'|'Ẵ'|'Ặ'|'Â'|'Ầ'|'Ấ'|'Ẩ'|'Ẫ'|'Ậ' => 'a',
+        'è'|'é'|'ẻ'|'ẽ'|'ẹ'|'ê'|'ề'|'ế'|'ể'|'ễ'|'ệ'
+        |'È'|'É'|'Ẻ'|'Ẽ'|'Ẹ'|'Ê'|'Ề'|'Ế'|'Ể'|'Ễ'|'Ệ' => 'e',
+        'ì'|'í'|'ỉ'|'ĩ'|'ị'|'Ì'|'Í'|'Ỉ'|'Ĩ'|'Ị' => 'i',
+        'ò'|'ó'|'ỏ'|'õ'|'ọ'|'ô'|'ồ'|'ố'|'ổ'|'ỗ'|'ộ'|'ơ'|'ờ'|'ớ'|'ở'|'ỡ'|'ợ'
+        |'Ò'|'Ó'|'Ỏ'|'Õ'|'Ọ'|'Ô'|'Ồ'|'Ố'|'Ổ'|'Ỗ'|'Ộ'|'Ơ'|'Ờ'|'Ớ'|'Ở'|'Ỡ'|'Ợ' => 'o',
+        'ù'|'ú'|'ủ'|'ũ'|'ụ'|'ư'|'ừ'|'ứ'|'ử'|'ữ'|'ự'
+        |'Ù'|'Ú'|'Ủ'|'Ũ'|'Ụ'|'Ư'|'Ừ'|'Ứ'|'Ử'|'Ữ'|'Ự' => 'u',
+        'ỳ'|'ý'|'ỷ'|'ỹ'|'ỵ'|'Ỳ'|'Ý'|'Ỷ'|'Ỹ'|'Ỵ' => 'y',
+        'đ'|'Đ' => 'd',
+        c => c.to_ascii_lowercase(),
+    }).collect()
+}
+
 fn scan_one_leaf(
     folder: &Path,
     flow: FlowType,
@@ -102,17 +121,18 @@ fn scan_leaf_export(
         }
     }
 
-    let pdf_path = match pdf {
-        Some(p) => p,
-        None => {
-            invalid.push(ScanError { folder_name, folder_path, reason: "Không tìm thấy file PDF".into() });
-            return;
-        }
-    };
-    if xlsx.is_none() {
-        invalid.push(ScanError { folder_name, folder_path, reason: "Thiếu file \"HANG XUAT *.xlsx\"".into() });
+    // Patch 37.63.4: Strict — cần CẢ 2 file. Thiếu file nào → list cụ thể.
+    let mut missing: Vec<&str> = Vec::new();
+    if pdf.is_none() { missing.push("Invoice"); }
+    if xlsx.is_none() { missing.push("Danh sách hàng"); }
+    if !missing.is_empty() {
+        invalid.push(ScanError {
+            folder_name, folder_path,
+            reason: format!("Thiếu file: {}", missing.join(", ")),
+        });
         return;
     }
+    let pdf_path = pdf.unwrap();
 
     let tentative_invoice_no = pdf_path.file_stem().map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| folder_name.clone());
@@ -182,7 +202,6 @@ fn scan_leaf_import(
     let mut sci: Option<PathBuf> = None;
     let mut awb: Option<PathBuf> = None;
     let mut notice: Option<PathBuf> = None;
-    let mut fallback_pdf: Option<PathBuf> = None;
     let mut xlsx: Option<PathBuf> = None;
     let mut ma_loai_hinh: Option<String> = None;
     let mut total_size: u64 = 0;
@@ -192,13 +211,15 @@ fn scan_leaf_import(
         let path = e.path();
         let name_orig = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let name = name_orig.to_lowercase();
+        // Patch 37.63.4: normalize bỏ dấu để match TBHĐ/Thông báo hàng đến...
+        let name_vn = normalize_vn(&name_orig);
         if is_junk_file(&name) { continue; }
         total_size += e.metadata().map(|m| m.len()).unwrap_or(0);
 
         // xlsx: HANG NHAP → parse ma_loai_hinh
-        if name.ends_with(".xlsx") && (name.starts_with("hang nhap")
-                                       || name.starts_with("hangnhap")
-                                       || name.starts_with("hang_nhap")) {
+        if name.ends_with(".xlsx") && (name_vn.starts_with("hang nhap")
+                                       || name_vn.starts_with("hangnhap")
+                                       || name_vn.starts_with("hang_nhap")) {
             if xlsx.is_none() { xlsx = Some(path.to_path_buf()); }
             if ma_loai_hinh.is_none() {
                 ma_loai_hinh = parse_ma_loai_hinh(&name_orig);
@@ -206,12 +227,14 @@ fn scan_leaf_import(
             continue;
         }
 
-        // Arrival notice: .docx / .doc / .pdf nếu tên khớp
-        let is_notice_name = name.contains("thong bao hang den")
-            || name.contains("thong_bao_hang_den")
-            || name.starts_with("tbhd")
-            || name.contains("_tbhd")
-            || name.contains("arrival notice");
+        // Arrival notice: .docx / .doc / .pdf — match sau khi strip dấu VN
+        let is_notice_name = name_vn.contains("thong bao hang den")
+            || name_vn.contains("thong_bao_hang_den")
+            || name_vn.contains("thongbaohangden")
+            || name_vn.starts_with("tbhd")
+            || name_vn.contains("_tbhd")
+            || name_vn.contains(" tbhd")
+            || name_vn.contains("arrival notice");
         if is_notice_name && notice.is_none() {
             if name.ends_with(".docx") || name.ends_with(".doc") || name.ends_with(".pdf") {
                 notice = Some(path.to_path_buf());
@@ -219,29 +242,32 @@ fn scan_leaf_import(
             }
         }
 
-        // PDF: phân vào SCI / AWB / fallback
+        // PDF: phân vào SCI / AWB (không fallback — strict)
         if name.ends_with(".pdf") {
             if name.contains("_sci") || name.ends_with("sci.pdf") {
                 if sci.is_none() { sci = Some(path.to_path_buf()); }
             } else if name.contains("awb") || name.contains("waybill") {
                 if awb.is_none() { awb = Some(path.to_path_buf()); }
-            } else if fallback_pdf.is_none() {
-                fallback_pdf = Some(path.to_path_buf());
             }
+            // Các PDF khác (ngoài SCI/AWB) → bỏ qua (file rác)
         }
     }
 
-    // SCI là bắt buộc — dùng làm MAIN pdf + derive invoice_no
-    let main_pdf = match sci.clone().or(fallback_pdf) {
-        Some(p) => p,
-        None => {
-            invalid.push(ScanError {
-                folder_name, folder_path,
-                reason: "IMPORT: Không tìm thấy file Commercial Invoice (*_SCI.pdf)".into(),
-            });
-            return;
-        }
-    };
+    // Patch 37.63.4: STRICT — cần ĐỦ 4 file. Thiếu file nào → list cụ thể bằng
+    // tên hiển thị user-friendly (VD "Thiếu file: Commercial Invoice, TBHĐ").
+    let mut missing: Vec<&str> = Vec::new();
+    if sci.is_none() { missing.push("Commercial Invoice"); }
+    if awb.is_none() { missing.push("Airways Bill"); }
+    if notice.is_none() { missing.push("TBHĐ"); }
+    if xlsx.is_none() { missing.push("Danh sách hàng nhập"); }
+    if !missing.is_empty() {
+        invalid.push(ScanError {
+            folder_name, folder_path,
+            reason: format!("Thiếu file: {}", missing.join(", ")),
+        });
+        return;
+    }
+    let main_pdf = sci.clone().unwrap();
 
     // Derive invoice_no từ tên SCI: "B13770432_SCI.pdf" → "13770432"
     // Patch 37.34: Chỉ giữ chữ số — Commercial Invoice Number trên SCI luôn là
@@ -274,12 +300,7 @@ fn scan_leaf_import(
         detect_carrier_from_pdf(&main_pdf)
     };
 
-    if awb.is_none() {
-        tracing::warn!("IMPORT {}: thiếu AWB — AI có thể không extract chính xác so_van_don", folder_name);
-    }
-    if notice.is_none() {
-        tracing::warn!("IMPORT {}: thiếu Thông báo hàng đến — AI có thể không extract được một số field", folder_name);
-    }
+    // Patch 37.63.4: 4-file strict → không còn warning thiếu file (đã validate ở trên)
     if ma_loai_hinh.is_none() {
         tracing::warn!("IMPORT {}: không parse được mã loại hình từ tên xlsx (cần 'HANG NHAP_XXX_...')", folder_name);
     }

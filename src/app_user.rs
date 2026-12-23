@@ -22,7 +22,7 @@ use egui_extras::{Column, TableBuilder};
 
 /// Render toàn bộ main window cho role USER.
 pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    // Drag-drop folder (USER cần upload)
+    // Drag-drop folder (USER chỉ dùng drag-drop để upload — không có nút upload nữa)
     app.handle_dropped_files(ctx);
 
     // Header ở trên (reuse)
@@ -30,7 +30,7 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         ui.add_space(4.0);
         app.ui_header_bar(ui);
     });
-    // Toolbar riêng cho USER: chỉ có Upload + Filter + Search
+    // Toolbar riêng cho USER
     egui::TopBottomPanel::top("user_toolbar").exact_height(44.0).show(ctx, |ui| {
         ui.add_space(4.0);
         render_user_toolbar(app, ui);
@@ -43,9 +43,14 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         .default_height(140.0).min_height(80.0)
         .show(ctx, |ui| { app.ui_log(ui); });
 
-    egui::CentralPanel::default().show(ctx, |ui| {
-        render_user_table(app, ui);
-    });
+    // Patch 37.63.4: thêm padding trái/phải (inner_margin) để table không sát biên
+    egui::CentralPanel::default()
+        .frame(egui::Frame::default()
+            .inner_margin(egui::Margin::symmetric(20.0, 10.0))
+            .fill(ctx.style().visuals.panel_fill))
+        .show(ctx, |ui| {
+            render_user_table(app, ui);
+        });
 
     // Reuse dialogs (upload / scan confirm / flow choice / Đối chiếu modal)
     app.ui_flow_choice_popup(ctx);
@@ -126,14 +131,10 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
 fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        // Button Upload folder — sau khi upload thành công, backend sẽ broadcast WS
-        // event new_upload → tool tự refetch danh sách (xem WorkerMsg::NewUpload).
-        // Không cần nút Refresh thủ công.
-        if ui.button(RichText::new("📁  Upload hồ sơ").size(14.0)
-            .color(Color32::from_rgb(90, 180, 110))).clicked()
-        {
-            app.action_add_folder(FlowType::Export);
-        }
+        // Patch 37.63.4: Bỏ nút Upload — dùng drag-drop folder vào window.
+        // Hint cho user biết:
+        ui.label(RichText::new("📥 Kéo thả folder vào đây để upload")
+            .color(Color32::from_rgb(130, 170, 230)).size(13.0).italics());
         ui.separator();
 
         // ───── Patch 37.63 Phase B: Notification bell với badge ─────
@@ -187,22 +188,21 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
 
+    // Patch 37.63.4: Bỏ cột "Số Invoice". Cột Chi tiết chỉ hiện khi error/warning.
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(100.0).at_least(80.0))    // Dạng
-        .column(Column::initial(140.0).at_least(110.0))   // Số Invoice
-        .column(Column::initial(290.0).at_least(180.0))   // Folder
-        .column(Column::initial(200.0))                   // Trạng thái
-        .column(Column::remainder().at_least(160.0))      // Chi tiết
-        .column(Column::exact(110.0))                     // Đối chiếu
+        .column(Column::initial(110.0).at_least(90.0))    // Dạng
+        .column(Column::initial(380.0).at_least(220.0))   // Folder
+        .column(Column::initial(220.0))                   // Trạng thái
+        .column(Column::remainder().at_least(160.0))      // Chi tiết (chỉ khi lỗi)
+        .column(Column::exact(120.0))                     // Đối chiếu
         .header(32.0, |mut header| {
             header.col(|ui| { ui.strong("Dạng"); });
-            header.col(|ui| { ui.strong("Số Invoice"); });
             header.col(|ui| { ui.strong("Folder"); });
             header.col(|ui| { ui.strong("Trạng thái"); });
-            header.col(|ui| { ui.strong("Chi tiết / Tiến độ"); });
+            header.col(|ui| { ui.strong("Chi tiết / Lỗi"); });
             header.col(|ui| { ui.strong("Đối chiếu"); });
         })
         .body(|mut body| {
@@ -217,34 +217,22 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                             .color(color).size(12.0).strong());
                     });
                     tr.col(|ui| {
-                        if row.has_ai_data {
-                            let label = format!("👁 #{}", row.invoice_no);
-                            let btn = egui::Button::new(RichText::new(label)
-                                .color(Color32::from_rgb(70, 160, 230)).strong())
-                                .fill(Color32::from_rgba_unmultiplied(70, 130, 180, 60))
-                                .rounding(6.0);
-                            if ui.add(btn)
-                                .on_hover_text("Click để xem data AI đã trích xuất")
-                                .clicked()
-                            {
-                                app.open_view_data(row.id, &row.invoice_no);
-                            }
-                        } else {
-                            ui.monospace(&row.invoice_no);
-                        }
-                    });
-                    tr.col(|ui| {
                         ui.label(&row.folder_name).on_hover_text(&row.pdf_path);
                     });
-                    // Trạng thái: giữ nguyên hiển thị + badge "Tờ khai #<số>" khi Done
                     tr.col(|ui| {
                         render_status_cell(ui, row, is_dark);
                     });
-                    // Chi tiết
+                    // Chi tiết: CHỈ hiện khi error/warning, Done thì để trống.
                     tr.col(|ui| {
-                        render_detail_cell(ui, row);
+                        let has_issue = matches!(row.status,
+                            InvoiceStatus::Error | InvoiceStatus::Warning)
+                            || row.cross_warning.is_some()
+                            || row.error_message.is_some();
+                        if has_issue {
+                            render_detail_cell(ui, row);
+                        }
+                        // else: để trống (sạch) khi thành công — yêu cầu Patch 37.63.4
                     });
-                    // ĐỐI CHIẾU — nút per-row
                     tr.col(|ui| {
                         let enabled = row.has_ai_data;
                         ui.add_enabled_ui(enabled, |ui| {
@@ -269,8 +257,9 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             if filtered.is_empty() {
                 body.row(40.0, |mut tr| {
                     tr.col(|ui| {
-                        ui.label(RichText::new("Chưa có hồ sơ nào — bấm '📁 Upload hồ sơ' để bắt đầu")
-                            .color(Color32::GRAY).italics());
+                        ui.label(RichText::new(
+                            "📥 Chưa có hồ sơ nào — kéo thả folder vào cửa sổ để upload"
+                        ).color(Color32::GRAY).italics());
                     });
                 });
             }
@@ -278,6 +267,7 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
 }
 
 fn render_status_cell(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
+    // Warning: số vận đơn/invoice/TBHĐ không khớp
     if row.cross_warning.is_some() || row.status == InvoiceStatus::Warning {
         let msg = row.cross_warning.as_deref().unwrap_or("Số vận đơn không khớp");
         egui::Frame::none()
@@ -285,11 +275,14 @@ fn render_status_cell(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
             .rounding(4.0)
             .inner_margin(egui::Margin::symmetric(8.0, 2.0))
             .show(ui, |ui| {
-                ui.label(RichText::new("⚠ WARNING").color(Color32::WHITE).strong().size(12.5));
+                ui.label(RichText::new("⚠ CẢNH BÁO").color(Color32::WHITE).strong().size(12.5));
             });
         ui.label(RichText::new(msg).color(Color32::from_rgb(220, 120, 40)).small());
         return;
     }
+    // Done: nếu có stt → badge tờ khai. Không có stt → chỉ "AI đã trích xuất"
+    // (status "done" trên backend = AI xong; ECUS result được WORKER lưu local,
+    //  chưa sync về backend — xem phase sau).
     if row.status == InvoiceStatus::Done {
         if let Some(stt) = &row.so_to_khai {
             egui::Frame::none()
@@ -300,9 +293,31 @@ fn render_status_cell(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
                     ui.label(RichText::new(format!("📋 Tờ khai #{}", stt))
                         .color(Color32::WHITE).strong().size(12.5));
                 });
-            return;
+        } else {
+            // Patch 37.63.4: label chính xác — backend Done = AI xong, chưa biết ECUS
+            egui::Frame::none()
+                .fill(Color32::from_rgb(90, 160, 230))
+                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("✅ AI đã trích xuất")
+                        .color(Color32::WHITE).strong().size(12.5));
+                });
         }
+        return;
     }
+    // Error
+    if row.status == InvoiceStatus::Error {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(220, 90, 90))
+            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("❌ LỖI").color(Color32::WHITE).strong().size(12.5));
+            });
+        return;
+    }
+    // Khác: label gốc
     let fg = row.status.label_color(is_dark);
     ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
 }
@@ -329,77 +344,106 @@ fn render_detail_cell(ui: &mut egui::Ui, row: &InvoiceRow) {
     }
 }
 
-/// Modal Đối chiếu — PLACEHOLDER layout full-screen.
+/// Modal Đối chiếu — PLACEHOLDER layout FULL-SCREEN với light theme.
+///
+/// Patch 37.63.5:
+///  - Nền trắng (light theme) vì sẽ preview PDF/ảnh/xlsx.
+///  - Full screen: chiếm toàn bộ cửa sổ app.
+///  - X đóng ở title bar (không tạo dòng heading riêng nữa).
+///  - Số invoice nằm trong title của Window — bỏ heading inline.
+///
 /// Phase sau (khi AI trích xuất tọa độ xong) sẽ hiện:
 ///  - Bên trái: file tờ khai .xlsx (upload từ user hoặc load từ ECUS output).
 ///  - Bên phải: chứng từ gốc (SCI invoice / AWB / Notice).
 ///  - Hover field tờ khai → highlight bounding box bên phải chứng từ.
-///  - Nếu field lấy từ file khác (vd NK có 3 file) → animation chuyển tab.
 fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let Some(ref st) = app.reconcile_state.clone() else { return; };
 
-    let mut close = false;
-    egui::Window::new(format!("🔍 Đối chiếu — Invoice #{}", st.invoice_no))
+    // Patch 37.63.5: Light-theme palette CHỈ cho modal này.
+    let light_bg = Color32::from_rgb(252, 252, 253);
+    let light_panel = Color32::from_rgb(244, 246, 249);
+    let light_border = Color32::from_rgb(220, 224, 230);
+    let light_text = Color32::from_rgb(30, 34, 42);
+    let light_muted = Color32::from_rgb(110, 118, 130);
+
+    // Window frame override — nền trắng + stroke nhẹ, không shadow (full-screen không cần).
+    let window_frame = egui::Frame::window(&ctx.style())
+        .fill(light_bg)
+        .stroke(egui::Stroke::new(1.0_f32, light_border))
+        .inner_margin(egui::Margin::same(14.0_f32))
+        .shadow(egui::epaint::Shadow::NONE);
+
+    // Window `.open(&mut bool)` sẽ tự thêm nút X ở góc phải title bar.
+    // Khi user bấm X, `open` thành false → ta clear reconcile_state.
+    let mut open = true;
+    let screen = ctx.screen_rect();
+
+    egui::Window::new(
+            RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
+                .color(light_text).strong()
+        )
+        .open(&mut open)                       // X ở title bar (built-in)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(ctx.screen_rect().size() - egui::vec2(40.0, 60.0))
+        .title_bar(true)
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(0.0_f32, 0.0_f32))
+        .fixed_size(screen.size())             // FULL screen
+        .frame(window_frame)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(format!("Đối chiếu Invoice #{}", st.invoice_no));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(RichText::new("✕ Đóng").size(14.0)).clicked() {
-                        close = true;
-                    }
-                });
-            });
-            ui.separator();
+            // Light visuals scope = bên trong modal này.
+            *ui.visuals_mut() = egui::Visuals::light();
+            ui.visuals_mut().widgets.noninteractive.bg_fill = light_panel;
+            ui.visuals_mut().widgets.noninteractive.weak_bg_fill = light_panel;
+            ui.visuals_mut().override_text_color = Some(light_text);
+            // Patch 37.63.5: Bỏ heading inline, bỏ hàng "Đóng" riêng — X đã ở title bar.
 
+            // Layout 2 cột full-height
+            let avail_h = ui.available_height();
             ui.columns(2, |cols| {
                 // ─── LEFT: file tờ khai .xlsx (placeholder) ───
                 cols[0].group(|ui| {
-                    ui.set_min_height(600.0);
+                    ui.set_min_height(avail_h - 20.0_f32);
                     ui.vertical(|ui| {
-                        ui.heading("📑 Tờ khai (.xlsx)");
+                        ui.heading(RichText::new("📑 Tờ khai (.xlsx)").color(light_text));
                         ui.separator();
-                        ui.add_space(8.0);
+                        ui.add_space(8.0_f32);
                         ui.label(RichText::new(
                             "⚙ Phần render tờ khai .xlsx + tọa độ field\n\
                              sẽ được thêm sau khi:\n\n\
-                             ① Bước 1 (point 1): prompt AI lấy thêm tọa độ\n\
-                             ② Bước 5: trích xuất số vận đơn + cross-check\n\
-                             ③ Sau đó dựng viewer + hover-highlight."
-                        ).color(Color32::GRAY));
-                        ui.add_space(20.0);
+                             ① prompt AI lấy thêm tọa độ\n\
+                             ② trích xuất số vận đơn + cross-check\n\
+                             ③ dựng viewer + hover-highlight."
+                        ).color(light_muted));
+                        ui.add_space(20.0_f32);
                         ui.label(RichText::new("Bước này chỉ là KHUNG — để hình dung.")
-                            .italics().color(Color32::from_rgb(200, 160, 60)));
+                            .italics().color(Color32::from_rgb(200, 130, 30)));
                     });
                 });
 
                 // ─── RIGHT: chứng từ gốc (placeholder) ───
                 cols[1].group(|ui| {
-                    ui.set_min_height(600.0);
+                    ui.set_min_height(avail_h - 20.0_f32);
                     ui.vertical(|ui| {
-                        ui.heading("📄 Chứng từ gốc");
+                        ui.heading(RichText::new("📄 Chứng từ gốc").color(light_text));
                         ui.separator();
-                        ui.add_space(8.0);
-                        // Giả lập tab (nếu NK: SCI / AWB / Notice)
+                        ui.add_space(8.0_f32);
                         ui.horizontal(|ui| {
                             let _ = ui.selectable_label(true, "SCI (Invoice)");
                             let _ = ui.selectable_label(false, "AWB (Vận đơn)");
                             let _ = ui.selectable_label(false, "Notice (Hàng đến)");
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(8.0_f32);
                         ui.label(RichText::new(
                             "⚙ Preview PDF/ảnh + highlight bounding box\n\
                              khi hover field bên trái."
-                        ).color(Color32::GRAY));
+                        ).color(light_muted));
                     });
                 });
             });
         });
 
-    if close {
+    // User bấm X trên title bar → open thành false → đóng modal.
+    if !open {
         app.reconcile_state = None;
     }
 }
