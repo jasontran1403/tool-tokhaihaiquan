@@ -943,6 +943,37 @@ impl ToKhaiApp {
                         xk, nk, warning_skipped
                     ));
                 }
+                WorkerMsg::InvoiceDeleted { owner_id, ids } => {
+                    // Patch 37.63.8: USER đã xóa → sync.
+                    //  - WORKER role: xóa khỏi local SQLite + reload rows_all + clear selection
+                    //  - USER role (chính chủ): sync_user_state_once đã handle qua event khác;
+                    //    nếu owner_id = mình, log để xác nhận; không cần refetch lại (đã có).
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    if self.ui_role == UiRole::Worker {
+                        match self.db.delete_many(&ids) {
+                            Ok(n) => {
+                                self.push_log(LogLevel::Info, format!(
+                                    "🗑 Sync: USER#{} xóa {} invoice → local gỡ {}",
+                                    owner_id, ids.len(), n
+                                ));
+                                // Clear selection nếu có ID trùng
+                                for id in &ids {
+                                    self.selected_worker_force.remove(id);
+                                }
+                                self.reload_rows();
+                            }
+                            Err(e) => {
+                                self.push_log(LogLevel::Warn, format!(
+                                    "Local delete fail: {}", e));
+                            }
+                        }
+                    } else if is_me {
+                        self.push_log(LogLevel::Info, format!(
+                            "✓ Server xác nhận xóa {} invoice", ids.len()
+                        ));
+                    }
+                }
                 WorkerMsg::UserInvoiceProgress { owner_id, invoice_id, invoice_no, step, pct, stage } => {
                     // Patch 37.63.7: USER role nhận progress realtime từ WORKER
                     let is_me = self.auth.as_ref()

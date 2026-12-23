@@ -268,6 +268,17 @@ fn run_loop(
                     }
                 }
 
+                // Patch 37.63.8: handle invoice_deleted event (USER xóa → WORKER sync local)
+                if ev.event == "invoice_deleted" {
+                    let owner_id = ev.owner_id.unwrap_or(0);
+                    let ids = ev.invoice_ids.clone().unwrap_or_default();
+                    if !ids.is_empty() {
+                        let _ = msg_tx.send(WorkerMsg::InvoiceDeleted { owner_id, ids });
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
                 // Patch 37.63.7: handle ecus_progress event (WORKER → USER relay)
                 if ev.event == "ecus_progress" {
                     if let (Some(owner_id), Some(invoice_id)) = (ev.owner_id, ev.invoice_id) {
@@ -1089,6 +1100,10 @@ fn handle_ecus_stage(
                 let _ = db.set_status(inv.id, InvoiceStatus::Done,
                     Some("save_draft"), Some(100.0), None);
                 let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+                // Patch 37.63.9: POST final status về backend → USER có thể xóa lại
+                if let Some(api) = api_ref {
+                    let _ = api.worker_post_progress(inv.id, "save_draft", 100.0, "done");
+                }
                 let stt_suffix = result.so_to_khai
                     .as_ref()
                     .map(|s| format!(" (STT #{})", s))
@@ -1098,11 +1113,16 @@ fn handle_ecus_stage(
                 overlay.lock().done = idx + 1;
             }
             Err(e) => {
+                let err_msg = e.to_string();
                 let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
-                    Some(&e.to_string()));
+                    Some(&err_msg));
                 let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+                // Patch 37.63.9: POST error status về backend
+                if let Some(api) = api_ref {
+                    let _ = api.worker_post_progress(inv.id, "error", 0.0, "error");
+                }
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
-                    message: format!("❌ {} lỗi ECUS: {}", inv.invoice_no, e) });
+                    message: format!("❌ {} lỗi ECUS: {}", inv.invoice_no, err_msg) });
             }
         }
     }
