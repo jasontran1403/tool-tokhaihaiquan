@@ -268,6 +268,22 @@ fn run_loop(
                     }
                 }
 
+                // Patch 37.63.7: handle ecus_progress event (WORKER → USER relay)
+                if ev.event == "ecus_progress" {
+                    if let (Some(owner_id), Some(invoice_id)) = (ev.owner_id, ev.invoice_id) {
+                        let _ = msg_tx.send(WorkerMsg::UserInvoiceProgress {
+                            owner_id,
+                            invoice_id,
+                            invoice_no: ev.invoice_no.clone().unwrap_or_default(),
+                            step: ev.step.clone().unwrap_or_default(),
+                            pct: ev.pct.unwrap_or(0.0),
+                            stage: ev.stage.clone().unwrap_or_default(),
+                        });
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
                 // Patch 37.63.3: handle new_upload event (backend báo có USER vừa upload).
                 if ev.event == "new_upload" {
                     let owner_id = ev.owner_id.unwrap_or(0);
@@ -394,7 +410,8 @@ fn run_loop(
                 });
 
                 // Stage C: ECUS automation (giữ nguyên — order xuất trước nhập sau đã có)
-                handle_ecus_stage(&db, ids, skip_ecus, start_step, &msg_tx, &overlay, &stopped);
+                handle_ecus_stage(&db, ids, skip_ecus, start_step, &msg_tx, &overlay, &stopped,
+                                  api.as_ref());
 
                 // Patch 37.35: Báo cho UI biết toàn bộ pipeline đã xong (mọi batch AI + ECUS).
                 // UI set finished_at từ event này → auto-close modal sau 5s.
@@ -916,6 +933,7 @@ fn handle_ecus_stage(
     msg_tx: &Sender<WorkerMsg>,
     overlay: &Arc<Mutex<OverlaySnapshot>>,
     stopped: &Arc<AtomicBool>,
+    api_ref: Option<&ApiClient>,
 ) {
     let ids: Vec<i64> = {
         let mut ranked: Vec<(i64, u8)> = ids.iter().map(|id| {
@@ -1030,6 +1048,7 @@ fn handle_ecus_stage(
         let inv_no_c = inv.invoice_no.clone();
         let total_c = total;
         let idx_c = idx + 1;
+        let inv_id_c = inv.id;
         let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let step_counter_c = step_counter.clone();
         let progress_cb = move |step: &str, pct: f32| {
@@ -1043,9 +1062,18 @@ fn handle_ecus_stage(
                 message: format!("  [ECUS] {} ({:.0}%)", step, pct) });
             let _ = msg_tx_c.send(WorkerMsg::EcusProgress {
                 invoice_no: inv_no_c.clone(), idx: idx_c, total: total_c,
-                step: step_name, step_idx: s_idx,
+                step: step_name.clone(), step_idx: s_idx,
                 step_total: step_total_estimate, step_data,
             });
+            // Patch 37.63.7: POST progress tới backend để relay WS cho USER.
+            // Fire-and-forget: lỗi chỉ log, không ảnh hưởng automation.
+            if let Some(api) = api_ref {
+                if let Err(e) = api.worker_post_progress(
+                    inv_id_c, &step_name, pct, "ecus_processing")
+                {
+                    tracing::debug!("worker_post_progress fail (ignored): {}", e);
+                }
+            }
         };
 
         match crate::automation::run(inv.flow, &ai_data, xlsx_path_opt.as_deref(),

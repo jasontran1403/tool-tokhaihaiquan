@@ -48,6 +48,13 @@ pub struct WsEvent {
     /// Patch 37.63.3: invoice_ids khi event = "new_upload"
     #[serde(default)]
     pub invoice_ids: Option<Vec<i64>>,
+    /// Patch 37.63.7: fields cho event = "ecus_progress"
+    #[serde(default)]
+    pub invoice_id: Option<i64>,
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub pct: Option<f32>,
 }
 
 /// 1 invoice trong event job_done

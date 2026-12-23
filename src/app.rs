@@ -115,6 +115,14 @@ pub struct ToKhaiApp {
     /// KHÔNG dùng `rows_all` (local SQLite). Vì USER chạy tool trên máy riêng,
     /// không phải máy có local DB chứa invoice (những invoice đó ở backend server).
     pub server_invoices: Vec<crate::api_client::UserInvoiceRow>,
+
+    // ─── Patch 37.63.6: USER delete selection + shift-click anchor ───
+    /// IDs invoice USER tick chọn để xóa.
+    pub selected_user_delete: HashSet<i64>,
+    /// Row index gần nhất user click (không shift) — làm anchor cho shift-click range select.
+    pub user_last_click_idx: Option<usize>,
+    /// Popup confirm xóa — chứa snapshot IDs lúc user bấm nút Xóa.
+    pub pending_user_delete: Option<Vec<i64>>,
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -314,6 +322,9 @@ impl ToKhaiApp {
             last_user_sync_at: None,
             selected_worker_force: HashSet::new(),
             server_invoices: Vec::new(),
+            selected_user_delete: HashSet::new(),
+            user_last_click_idx: None,
+            pending_user_delete: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -597,6 +608,81 @@ impl ToKhaiApp {
         self.push_log(LogLevel::Success, "▶ Scheduler WORKER: START");
     }
 
+    /// Patch 37.63.6: USER user bấm nút Xóa → open confirm popup.
+    pub fn action_user_delete_prompt(&mut self) {
+        if self.selected_user_delete.is_empty() {
+            self.flash("Chưa chọn invoice nào", Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        let ids: Vec<i64> = self.selected_user_delete.iter().copied().collect();
+        self.pending_user_delete = Some(ids);
+    }
+
+    /// Patch 37.63.6: User confirm → thực sự xóa qua backend.
+    pub fn action_user_delete_confirmed(&mut self) {
+        let Some(ids) = self.pending_user_delete.take() else { return; };
+        let Some(auth) = self.auth.clone() else { return; };
+        let n = ids.len();
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e));
+                return;
+            }
+        };
+        api.set_token(Some(auth.token));
+        match api.delete_my_invoices_batch(&ids) {
+            Ok((deleted, skipped)) => {
+                self.push_log(LogLevel::Success, format!(
+                    "🗑 Xóa xong: {} thành công, {} bỏ qua", deleted, skipped
+                ));
+                self.flash(format!("Đã xóa {} invoice", deleted),
+                           Color32::from_rgb(90, 180, 110));
+                self.selected_user_delete.clear();
+                self.user_last_click_idx = None;
+                // Refetch list
+                self.sync_user_state_once();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Xóa thất bại: {}", e));
+                self.flash(format!("Lỗi xóa: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
+        let _ = n;
+    }
+
+    /// Patch 37.63.6: Toggle 1 invoice trong selection. Nếu `shift_held` + có anchor → range select.
+    pub fn user_toggle_select(&mut self, idx: usize, id: i64, shift_held: bool) {
+        if shift_held {
+            if let Some(anchor) = self.user_last_click_idx {
+                let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+                let rows = self.filtered_rows_cloned();
+                for (i, r) in rows.iter().enumerate() {
+                    if i >= lo && i <= hi {
+                        self.selected_user_delete.insert(r.id);
+                    }
+                }
+                return;
+            }
+        }
+        if self.selected_user_delete.contains(&id) {
+            self.selected_user_delete.remove(&id);
+        } else {
+            self.selected_user_delete.insert(id);
+        }
+        self.user_last_click_idx = Some(idx);
+    }
+
+    /// Patch 37.63.6: tick/untick all trong filtered rows.
+    pub fn user_toggle_select_all(&mut self, select: bool) {
+        let rows = self.filtered_rows_cloned();
+        if select {
+            for r in &rows { self.selected_user_delete.insert(r.id); }
+        } else {
+            for r in &rows { self.selected_user_delete.remove(&r.id); }
+        }
+    }
+
     /// Patch 37.63: user click Stop.
     pub fn action_scheduler_stop(&mut self) {
         let _ = self.worker.cmd_tx.send(WorkerCmd::SchedulerStop);
@@ -703,8 +789,9 @@ impl ToKhaiApp {
                 carrier: s.carrier.as_deref().map(Carrier::from_str).unwrap_or(Carrier::Unknown),
                 status: InvoiceStatus::from_str(&s.status),
                 split_count: None,
-                current_step: None,
-                progress_pct: None,
+                // Patch 37.63.7: forward progress từ WS update vào InvoiceRow để UI render
+                current_step: s.current_step.clone(),
+                progress_pct: s.progress_pct,
                 error_message: s.error_message.clone(),
                 done_at: s.processed_at.clone(),
                 pdf_path: String::new(),
@@ -855,6 +942,30 @@ impl ToKhaiApp {
                         "🔎 Scan: {} XK + {} NK | skip {} WARNING",
                         xk, nk, warning_skipped
                     ));
+                }
+                WorkerMsg::UserInvoiceProgress { owner_id, invoice_id, invoice_no, step, pct, stage } => {
+                    // Patch 37.63.7: USER role nhận progress realtime từ WORKER
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    if self.ui_role == UiRole::User && is_me {
+                        // Update server_invoices in-place: find by id → set current_step + pct
+                        if let Some(inv) = self.server_invoices.iter_mut()
+                            .find(|i| i.id == invoice_id)
+                        {
+                            inv.current_step = Some(step.clone());
+                            inv.progress_pct = Some(pct);
+                            // Update status nếu stage thay đổi
+                            if !stage.is_empty() && inv.status != stage {
+                                inv.status = stage.clone();
+                            }
+                        }
+                        // Chỉ log 1 dòng mỗi vài step để không spam (log every 20%)
+                        if pct == 0.0 || pct >= 100.0 || (pct as i32) % 20 == 0 {
+                            self.push_log(LogLevel::Info, format!(
+                                "📡 #{} — {} ({:.0}%)", invoice_no, step, pct
+                            ));
+                        }
+                    }
                 }
                 WorkerMsg::NewUpload { owner_id, flow, folder_name, count } => {
                     // Patch 37.63.3: Nhận event upload mới từ backend

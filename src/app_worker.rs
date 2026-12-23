@@ -23,29 +23,48 @@ use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
+// Patch 37.63.6: Side padding chuẩn cho WORKER UI.
+const SIDE_PAD_W: f32 = 20.0;
+
+fn padded_frame_w(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::default()
+        .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 6.0_f32))
+        .fill(ctx.style().visuals.panel_fill)
+}
+
 pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("worker_header").exact_height(38.0).show(ctx, |ui| {
-        ui.add_space(4.0);
-        app.ui_header_bar(ui);
-    });
-    egui::TopBottomPanel::top("worker_control").exact_height(100.0).show(ctx, |ui| {
-        ui.add_space(6.0);
-        render_scheduler_card(app, ui);
-    });
-    egui::TopBottomPanel::bottom("worker_status").exact_height(28.0).show(ctx, |ui| {
-        app.ui_status_bar(ui);
-    });
-    egui::TopBottomPanel::bottom("worker_log").resizable(true)
-        .default_height(180.0).min_height(80.0)
+    egui::TopBottomPanel::top("worker_header")
+        .frame(padded_frame_w(ctx))
+        .exact_height(46.0_f32)
+        .show(ctx, |ui| { app.ui_header_bar(ui); });
+
+    egui::TopBottomPanel::top("worker_control")
+        .frame(padded_frame_w(ctx))
+        .exact_height(108.0_f32)
+        .show(ctx, |ui| { render_scheduler_card(app, ui); });
+
+    egui::TopBottomPanel::bottom("worker_status")
+        .frame(padded_frame_w(ctx))
+        .exact_height(36.0_f32)
+        .show(ctx, |ui| { app.ui_status_bar(ui); });
+
+    egui::TopBottomPanel::bottom("worker_log")
+        .frame(padded_frame_w(ctx))
+        .resizable(true)
+        .default_height(180.0_f32).min_height(80.0_f32)
         .show(ctx, |ui| { app.ui_log(ui); });
 
-    egui::CentralPanel::default().show(ctx, |ui| {
-        if !app.active_jobs_is_empty() {
-            app.ui_active_card(ui);
-            ui.add_space(6.0);
-        }
-        render_worker_table(app, ui);
-    });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::default()
+            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 10.0_f32))
+            .fill(ctx.style().visuals.panel_fill))
+        .show(ctx, |ui| {
+            if !app.active_jobs_is_empty() {
+                app.ui_active_card(ui);
+                ui.add_space(6.0_f32);
+            }
+            render_worker_table(app, ui);
+        });
 
     // Reuse popup từ admin (progress/session/not-running/... nếu cần)
     app.ui_job_session_modal(ctx);
@@ -215,16 +234,17 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let all_selected = !eligible_ids.is_empty()
         && eligible_ids.iter().all(|id| app.selected_worker_force.contains(id));
 
+    // Patch 37.63.6: table không resize, full width (cột cuối remainder fill)
     TableBuilder::new(ui)
         .striped(true)
-        .resizable(true)
+        .resizable(false)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::exact(44.0))                      // Checkbox (always rendered, disabled when running)
-        .column(Column::initial(100.0).at_least(80.0))
-        .column(Column::initial(140.0).at_least(110.0))
-        .column(Column::initial(290.0).at_least(180.0))
-        .column(Column::initial(200.0))
-        .column(Column::remainder().at_least(160.0))
+        .column(Column::exact(44.0_f32))                      // Checkbox
+        .column(Column::exact(110.0_f32))                     // Dạng
+        .column(Column::exact(150.0_f32))                     // Số Invoice
+        .column(Column::initial(320.0_f32).at_least(200.0_f32)) // Folder
+        .column(Column::exact(220.0_f32))                     // Trạng thái
+        .column(Column::remainder().at_least(160.0_f32))      // Chi tiết fill
         .header(32.0, |mut header| {
             // Header checkbox: chọn/bỏ chọn all khi Idle, disabled khi scheduler chạy
             header.col(|ui| {

@@ -466,6 +466,16 @@ pub enum WorkerMsg {
     /// WORKER → nếu scheduler Running + Sleeping đã bật next_scan_at = 0 → trigger scan;
     /// Running + job hoặc Idle → chỉ log.
     NewUpload { owner_id: i64, flow: String, folder_name: String, count: usize },
+    /// Patch 37.63.7: Backend relay progress ECUS automation từ WORKER tới USER.
+    /// USER tool (owner_id = mình) update bảng realtime (cột Chi tiết/Tiến độ).
+    UserInvoiceProgress {
+        owner_id: i64,
+        invoice_id: i64,
+        invoice_no: String,
+        step: String,
+        pct: f32,
+        stage: String,
+    },
 }
 
 /// Patch 37.63 Phase B: notification realtime khi USER đang online.

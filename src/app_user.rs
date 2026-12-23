@@ -20,33 +20,44 @@ use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 
+// Patch 37.63.6: Side padding chuẩn cho tất cả panel (header/toolbar/status/log/central).
+const SIDE_PAD: f32 = 20.0;
+
+fn padded_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::default()
+        .inner_margin(egui::Margin::symmetric(SIDE_PAD, 6.0_f32))
+        .fill(ctx.style().visuals.panel_fill)
+}
+
 /// Render toàn bộ main window cho role USER.
 pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     // Drag-drop folder (USER chỉ dùng drag-drop để upload — không có nút upload nữa)
     app.handle_dropped_files(ctx);
 
-    // Header ở trên (reuse)
-    egui::TopBottomPanel::top("user_header").exact_height(38.0).show(ctx, |ui| {
-        ui.add_space(4.0);
-        app.ui_header_bar(ui);
-    });
-    // Toolbar riêng cho USER
-    egui::TopBottomPanel::top("user_toolbar").exact_height(44.0).show(ctx, |ui| {
-        ui.add_space(4.0);
-        render_user_toolbar(app, ui);
-    });
+    egui::TopBottomPanel::top("user_header")
+        .frame(padded_frame(ctx))
+        .exact_height(46.0_f32)
+        .show(ctx, |ui| { app.ui_header_bar(ui); });
 
-    egui::TopBottomPanel::bottom("user_status").exact_height(28.0).show(ctx, |ui| {
-        app.ui_status_bar(ui);
-    });
-    egui::TopBottomPanel::bottom("user_log").resizable(true)
-        .default_height(140.0).min_height(80.0)
+    egui::TopBottomPanel::top("user_toolbar")
+        .frame(padded_frame(ctx))
+        .exact_height(52.0_f32)
+        .show(ctx, |ui| { render_user_toolbar(app, ui); });
+
+    egui::TopBottomPanel::bottom("user_status")
+        .frame(padded_frame(ctx))
+        .exact_height(36.0_f32)
+        .show(ctx, |ui| { app.ui_status_bar(ui); });
+
+    egui::TopBottomPanel::bottom("user_log")
+        .frame(padded_frame(ctx))
+        .resizable(true)
+        .default_height(140.0_f32).min_height(80.0_f32)
         .show(ctx, |ui| { app.ui_log(ui); });
 
-    // Patch 37.63.4: thêm padding trái/phải (inner_margin) để table không sát biên
     egui::CentralPanel::default()
         .frame(egui::Frame::default()
-            .inner_margin(egui::Margin::symmetric(20.0, 10.0))
+            .inner_margin(egui::Margin::symmetric(SIDE_PAD, 10.0_f32))
             .fill(ctx.style().visuals.panel_fill))
         .show(ctx, |ui| {
             render_user_table(app, ui);
@@ -58,10 +69,10 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     app.ui_overwrite_confirm(ctx);
     app.ui_toast(ctx);
     app.ui_view_data(ctx);
-    // Modal Đối chiếu (placeholder — phase sau sẽ có logic thật)
     render_reconcile_modal(app, ctx);
-    // Patch 37.63: Popup notifications
     render_notification_popup(app, ctx);
+    // Patch 37.63.6: Popup confirm xóa invoice
+    render_delete_confirm_popup(app, ctx);
 }
 
 /// Patch 37.63: Popup hiển thị notifications chưa đọc khi user mở app / login.
@@ -131,10 +142,26 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
 fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        // Patch 37.63.4: Bỏ nút Upload — dùng drag-drop folder vào window.
-        // Hint cho user biết:
         ui.label(RichText::new("📥 Kéo thả folder vào đây để upload")
             .color(Color32::from_rgb(130, 170, 230)).size(13.0).italics());
+        ui.separator();
+
+        // Patch 37.63.6: Nút Xóa — enable khi có selection
+        let n_del = app.selected_user_delete.len();
+        let can_del = n_del > 0;
+        ui.add_enabled_ui(can_del, |ui| {
+            let btn = egui::Button::new(RichText::new(format!("🗑 Xóa ({})", n_del))
+                    .size(13.0).color(Color32::WHITE).strong())
+                .fill(if can_del { Color32::from_rgb(220, 90, 90) }
+                      else { Color32::from_rgb(100, 100, 110) })
+                .rounding(4.0);
+            let r = ui.add(btn);
+            if !can_del {
+                r.clone().on_disabled_hover_text("Tick chọn invoice trước");
+            } else if r.on_hover_text("Xóa invoice đã chọn (có confirm)").clicked() {
+                app.action_user_delete_prompt();
+            }
+        });
         ui.separator();
 
         // ───── Patch 37.63 Phase B: Notification bell với badge ─────
@@ -188,17 +215,33 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
 
-    // Patch 37.63.4: Bỏ cột "Số Invoice". Cột Chi tiết chỉ hiện khi error/warning.
+    // Patch 37.63.6: Table không resize, full width, có cột checkbox trước "Dạng".
+    // Tri-state header checkbox: all / partial / none.
+    let all_ids: Vec<i64> = filtered.iter().map(|r| r.id).collect();
+    let all_selected = !all_ids.is_empty()
+        && all_ids.iter().all(|id| app.selected_user_delete.contains(id));
+    let shift_held = ui.input(|i| i.modifiers.shift);
+
     TableBuilder::new(ui)
         .striped(true)
-        .resizable(true)
+        .resizable(false)                                   // Patch 37.63.6: không resize
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(110.0).at_least(90.0))    // Dạng
-        .column(Column::initial(380.0).at_least(220.0))   // Folder
-        .column(Column::initial(220.0))                   // Trạng thái
-        .column(Column::remainder().at_least(160.0))      // Chi tiết (chỉ khi lỗi)
-        .column(Column::exact(120.0))                     // Đối chiếu
-        .header(32.0, |mut header| {
+        .column(Column::exact(44.0_f32))                    // Checkbox
+        .column(Column::exact(110.0_f32))                   // Dạng
+        .column(Column::initial(380.0_f32).at_least(220.0_f32)) // Folder
+        .column(Column::exact(220.0_f32))                   // Trạng thái
+        .column(Column::remainder().at_least(160.0_f32))    // Chi tiết (flex-fill)
+        .column(Column::exact(130.0_f32))                   // Đối chiếu
+        .header(32.0_f32, |mut header| {
+            header.col(|ui| {
+                let mut on = all_selected;
+                if ui.checkbox(&mut on, "")
+                    .on_hover_text("Chọn/bỏ chọn tất cả invoice hiển thị")
+                    .changed()
+                {
+                    app.user_toggle_select_all(on);
+                }
+            });
             header.col(|ui| { ui.strong("Dạng"); });
             header.col(|ui| { ui.strong("Folder"); });
             header.col(|ui| { ui.strong("Trạng thái"); });
@@ -206,8 +249,20 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             header.col(|ui| { ui.strong("Đối chiếu"); });
         })
         .body(|mut body| {
-            for row in &filtered {
+            for (idx, row) in filtered.iter().enumerate() {
                 body.row(text_h, |mut tr| {
+                    // Checkbox + shift-click range
+                    tr.col(|ui| {
+                        let mut on = app.selected_user_delete.contains(&row.id);
+                        let hint = if shift_held {
+                            "Shift+click để chọn RANGE từ invoice tick trước tới đây"
+                        } else {
+                            "Click: toggle. Shift+click: chọn range từ ô trước"
+                        };
+                        if ui.checkbox(&mut on, "").on_hover_text(hint).changed() {
+                            app.user_toggle_select(idx, row.id, shift_held);
+                        }
+                    });
                     tr.col(|ui| {
                         let (icon, text, color) = match row.flow {
                             FlowType::Import => ("📥", "Nhập khẩu", Color32::from_rgb(100, 140, 210)),
@@ -219,30 +274,37 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                     tr.col(|ui| {
                         ui.label(&row.folder_name).on_hover_text(&row.pdf_path);
                     });
+                    tr.col(|ui| { render_status_cell(ui, row, is_dark); });
                     tr.col(|ui| {
-                        render_status_cell(ui, row, is_dark);
-                    });
-                    // Chi tiết: CHỈ hiện khi error/warning, Done thì để trống.
-                    tr.col(|ui| {
+                        // Patch 37.63.7: hiện progress bar khi đang processing (WS update)
+                        let is_processing = row.status.is_processing();
                         let has_issue = matches!(row.status,
                             InvoiceStatus::Error | InvoiceStatus::Warning)
                             || row.cross_warning.is_some()
                             || row.error_message.is_some();
-                        if has_issue {
+                        if is_processing && (row.current_step.is_some() || row.progress_pct.is_some()) {
+                            ui.horizontal(|ui| {
+                                if let Some(pct) = row.progress_pct {
+                                    ui.add(egui::ProgressBar::new(pct / 100.0_f32)
+                                        .desired_width(70.0_f32)
+                                        .text(format!("{:.0}%", pct)));
+                                }
+                                if let Some(step) = &row.current_step {
+                                    ui.label(RichText::new(step)
+                                        .small().color(Color32::from_rgb(130, 170, 230)));
+                                }
+                            });
+                        } else if has_issue {
                             render_detail_cell(ui, row);
                         }
-                        // else: để trống (sạch) khi thành công — yêu cầu Patch 37.63.4
                     });
                     tr.col(|ui| {
                         let enabled = row.has_ai_data;
                         ui.add_enabled_ui(enabled, |ui| {
                             let btn = egui::Button::new(RichText::new("🔍 Đối chiếu")
-                                .size(12.5)
-                                .color(if enabled {
+                                .size(12.5).color(if enabled {
                                     Color32::from_rgb(90, 160, 230)
-                                } else {
-                                    Color32::GRAY
-                                }));
+                                } else { Color32::GRAY }));
                             let r = ui.add(btn);
                             if !enabled {
                                 r.clone().on_disabled_hover_text(
@@ -255,7 +317,8 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 });
             }
             if filtered.is_empty() {
-                body.row(40.0, |mut tr| {
+                body.row(40.0_f32, |mut tr| {
+                    tr.col(|_ui| {});
                     tr.col(|ui| {
                         ui.label(RichText::new(
                             "📥 Chưa có hồ sơ nào — kéo thả folder vào cửa sổ để upload"
@@ -446,4 +509,42 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     if !open {
         app.reconcile_state = None;
     }
+}
+
+/// Patch 37.63.6: Popup confirm xóa — hiện khi bấm nút 🗑 Xóa.
+/// User phải bấm "Xóa" thêm lần nữa trong popup để confirm.
+fn render_delete_confirm_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    let Some(ids) = app.pending_user_delete.clone() else { return; };
+    let n = ids.len();
+    let mut do_delete = false;
+    let mut cancel = false;
+
+    egui::Window::new("🗑 Xóa invoice")
+        .collapsible(false).resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        .default_width(420.0_f32)
+        .show(ctx, |ui| {
+            ui.add_space(6.0_f32);
+            ui.label(RichText::new(format!(
+                "Bạn có chắc muốn XÓA {} invoice đã chọn?", n
+            )).size(14.0).strong());
+            ui.add_space(4.0_f32);
+            ui.label(RichText::new(
+                "Hành động này sẽ xóa cả bản ghi + file trên server. Không khôi phục được."
+            ).color(Color32::from_rgb(220, 150, 60)).size(12.5));
+            ui.add_space(14.0_f32);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("✕ Hủy").size(13.5))
+                    .rounding(4.0)).clicked() { cancel = true; }
+                ui.add_space(8.0_f32);
+                if ui.add(egui::Button::new(RichText::new("🗑 Xóa").size(13.5)
+                        .color(Color32::WHITE).strong())
+                    .fill(Color32::from_rgb(220, 90, 90)).rounding(4.0))
+                    .clicked() { do_delete = true; }
+            });
+            ui.add_space(4.0_f32);
+        });
+
+    if cancel { app.pending_user_delete = None; }
+    if do_delete { app.action_user_delete_confirmed(); }
 }

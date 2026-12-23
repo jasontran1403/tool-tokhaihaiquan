@@ -92,12 +92,25 @@ pub struct UserInvoiceRow {
     pub updated_at: Option<String>,
     pub processed_at: Option<String>,
     pub ma_loai_hinh: Option<String>,
+    // Patch 37.63.7: field runtime (không từ backend, update bởi WS)
+    #[serde(default)]
+    pub current_step: Option<String>,
+    #[serde(default)]
+    pub progress_pct: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct UserSummary {
     pub unread_notifications: i64,
     pub processing_invoices: i64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct DeleteBatchResult {
+    pub deleted: usize,
+    pub skipped: usize,
+    #[serde(default)]
+    pub failed_ids: Vec<i64>,
 }
 
 /// Patch 37.32: 1 file trong batch item với role (EXPORT = MAIN; IMPORT = SCI/AWB/NOTICE).
@@ -483,6 +496,50 @@ impl ApiClient {
         let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT))
             .send().map_err(|e| anyhow!("Network: {}", e))?;
         if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Patch 37.63.6: Xóa 1 invoice (chỉ của chính user).
+    pub fn delete_my_invoice(&self, id: i64) -> Result<()> {
+        let url = format!("{}/api/user/invoices/{}", self.base_url, id);
+        let resp = self.with_auth(self.http.delete(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Patch 37.63.6: Xóa batch nhiều invoice 1 lúc. Trả về (deleted, skipped).
+    pub fn delete_my_invoices_batch(&self, ids: &[i64]) -> Result<(usize, usize)> {
+        let url = format!("{}/api/user/invoices/delete-batch", self.base_url);
+        let body = serde_json::json!({ "ids": ids });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<DeleteBatchResult> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let d = api.data.ok_or_else(|| anyhow!("Backend không trả data"))?;
+        Ok((d.deleted, d.skipped))
+    }
+
+    /// Patch 37.63.7: WORKER tool POST progress ECUS automation lên backend
+    /// → backend broadcast WS → USER tool realtime update.
+    /// Fire-and-forget: lỗi chỉ log, không panic (progress không critical).
+    pub fn worker_post_progress(&self, invoice_id: i64,
+                                step: &str, pct: f32, stage: &str) -> Result<()> {
+        let url = format!("{}/api/worker/invoice/{}/progress", self.base_url, invoice_id);
+        let body = serde_json::json!({
+            "step": step, "pct": pct, "stage": stage, "message": null
+        });
+        let resp = self.with_auth(self.http.post(&url).json(&body)
+                .timeout(std::time::Duration::from_secs(5)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
         if !resp.status().is_success() {
             return Err(anyhow!("HTTP {}", resp.status()));
         }
