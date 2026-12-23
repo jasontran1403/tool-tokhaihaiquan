@@ -99,25 +99,43 @@ fn run_app() {
     std::process::exit(1);
 }
 
-/// Patch 37.23: Load icon cửa sổ từ CHÍNH file `assets/icon.ico` (dùng chung với
-/// icon exe mà build.rs nhúng) → chỉ cần quản lý 1 file icon duy nhất.
+/// Patch 37.63.1: Load icon ở RUNTIME (fs::read) thay vì compile-time (include_bytes!).
 ///
-/// Giải mã .ico bằng crate `image` (feature "ico") rồi convert sang RGBA8 cho eframe.
-/// Vì dùng `include_bytes!`, file BẮT BUỘC tồn tại lúc compile — thiếu `assets/icon.ico`
-/// sẽ lỗi build (giống lỗi migrations). Đổi icon: thay `assets/icon.ico` rồi rebuild.
+/// Lý do: cross-platform build (vd macOS) không có `assets/icon.ico` → include_bytes!
+/// fail build. Runtime load: tool dùng icon nếu file tồn tại cạnh exe hoặc trong
+/// assets/, nếu không có thì bỏ qua (icon không bắt buộc).
+///
+/// Thứ tự tìm:
+///   1. <exe-dir>/icon.ico          (deploy mode: đặt icon cùng exe)
+///   2. <exe-dir>/assets/icon.ico   (deploy mode: subfolder assets/)
+///   3. assets/icon.ico             (dev mode: `cargo run` từ project root)
 fn load_app_icon() -> Option<egui::IconData> {
-    let bytes = include_bytes!("../assets/icon.ico");
-    match image::load_from_memory(bytes) {
-        Ok(img) => {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            Some(egui::IconData { rgba: rgba.into_raw(), width: w, height: h })
-        }
-        Err(e) => {
-            tracing::warn!("Không load được assets/icon.ico: {e}");
-            None
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("icon.ico"));
+            candidates.push(dir.join("assets").join("icon.ico"));
         }
     }
+    candidates.push(std::path::PathBuf::from("assets/icon.ico"));
+
+    for path in candidates {
+        if !path.exists() { continue; }
+        match std::fs::read(&path) {
+            Ok(bytes) => match image::load_from_memory(&bytes) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    tracing::info!("App icon loaded from: {:?}", path);
+                    return Some(egui::IconData { rgba: rgba.into_raw(), width: w, height: h });
+                }
+                Err(e) => tracing::warn!("Không decode được {:?}: {}", path, e),
+            },
+            Err(e) => tracing::warn!("Không đọc được {:?}: {}", path, e),
+        }
+    }
+    tracing::info!("Không tìm thấy icon — tool chạy không icon (không bắt buộc)");
+    None
 }
 
 fn try_run_with(

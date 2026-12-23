@@ -126,13 +126,40 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state {
                         WorkerScheduler::Idle => {
-                            if ui.add(egui::Button::new(RichText::new("▶ Start").size(16.0)
+                            // Patch 37.63.1: 2 nút cạnh nhau khi Idle — Start auto + Force
+                            let n_sel = app.selected_worker_force.len();
+                            let force_enabled = n_sel > 0;
+                            ui.add_enabled_ui(force_enabled, |ui| {
+                                let btn = egui::Button::new(RichText::new(
+                                        format!("⚡ Force xử lý ({})", n_sel)
+                                    ).size(15.0).color(Color32::WHITE).strong())
+                                    .fill(if force_enabled {
+                                        Color32::from_rgb(220, 140, 60)
+                                    } else {
+                                        Color32::from_rgb(90, 90, 100)
+                                    })
+                                    .rounding(6.0);
+                                let r = ui.add(btn);
+                                if !force_enabled {
+                                    r.clone().on_disabled_hover_text(
+                                        "Tick chọn invoice ở bảng bên dưới trước");
+                                } else if r.on_hover_text(
+                                    "Xử lý ngay invoice đã chọn, bỏ qua lịch 30'/lần"
+                                ).clicked()
+                                {
+                                    app.action_worker_force_process();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if ui.add(egui::Button::new(RichText::new("▶ Start Auto").size(16.0)
                                     .color(Color32::WHITE).strong())
                                     .fill(Color32::from_rgb(70, 170, 95))
                                     .rounding(6.0))
                                 .on_hover_text("Bắt đầu quét hồ sơ 30 phút/lần")
                                 .clicked()
                             {
+                                // Clear selection khi vào chế độ auto (tránh force conflict)
+                                app.selected_worker_force.clear();
                                 app.action_scheduler_start();
                             }
                         }
@@ -153,36 +180,69 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         });
 }
 
-/// Bảng invoice read-only của WORKER (xem được invoice của TẤT CẢ user).
-/// Khác USER: không có nút Đối chiếu per-row; có thêm cột "User" cho biết hồ sơ của ai.
+/// Bảng invoice của WORKER (xem được invoice của TẤT CẢ user).
+/// Patch 37.63.1: thêm cột CHECKBOX ở đầu khi scheduler_state == Idle — để WORKER tick
+/// chọn invoice bấm Force. Khi scheduler Running/Sleeping → cột checkbox disabled (xám).
 fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 10.0;
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
+    let scheduler_idle = app.scheduler_state == WorkerScheduler::Idle;
 
-    // Toolbar mini — chỉ filter + search
+    // Toolbar mini
     ui.horizontal(|ui| {
         let (done, warning, error, pending) = app.rows_summary();
         ui.label(RichText::new(format!(
             "Tổng: {} | ✅ Done: {} | ⚠ Warning: {} | ❌ Lỗi: {} | ⏳ Chờ: {}",
             app.rows_all_len(), done, warning, error, pending
         )).color(Color32::GRAY).size(12.5));
+        if !scheduler_idle {
+            ui.separator();
+            ui.label(RichText::new("🔒 Scheduler đang chạy — chọn invoice bị tắt")
+                .color(Color32::from_rgb(220, 160, 70)).size(12.0).italics());
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             app.ui_filter_search(ui);
         });
     });
     ui.add_space(4.0);
 
+    // Checkbox header state (tri-state)
+    let eligible_ids: Vec<i64> = filtered.iter()
+        .filter(|r| r.status.is_selectable() || matches!(r.status,
+            InvoiceStatus::Done | InvoiceStatus::Error | InvoiceStatus::Ready))
+        .map(|r| r.id).collect();
+    let all_selected = !eligible_ids.is_empty()
+        && eligible_ids.iter().all(|id| app.selected_worker_force.contains(id));
+
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::exact(44.0))                      // Checkbox (always rendered, disabled when running)
         .column(Column::initial(100.0).at_least(80.0))
         .column(Column::initial(140.0).at_least(110.0))
         .column(Column::initial(290.0).at_least(180.0))
         .column(Column::initial(200.0))
         .column(Column::remainder().at_least(160.0))
         .header(32.0, |mut header| {
+            // Header checkbox: chọn/bỏ chọn all khi Idle, disabled khi scheduler chạy
+            header.col(|ui| {
+                ui.add_enabled_ui(scheduler_idle, |ui| {
+                    let mut on = all_selected;
+                    if ui.checkbox(&mut on, "")
+                        .on_hover_text(if scheduler_idle {
+                            "Chọn/bỏ chọn tất cả invoice hiển thị"
+                        } else {
+                            "Scheduler đang chạy — không chọn được"
+                        })
+                        .changed()
+                    {
+                        if on { app.selected_worker_force.extend(eligible_ids.iter().copied()); }
+                        else { for id in &eligible_ids { app.selected_worker_force.remove(id); } }
+                    }
+                });
+            });
             header.col(|ui| { ui.strong("Dạng"); });
             header.col(|ui| { ui.strong("Số Invoice"); });
             header.col(|ui| { ui.strong("Folder"); });
@@ -192,6 +252,19 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         .body(|mut body| {
             for row in &filtered {
                 body.row(text_h, |mut tr| {
+                    // Checkbox cell: enabled khi Idle + status selectable (hoặc Done/Error/Ready để retry)
+                    tr.col(|ui| {
+                        let can_select = scheduler_idle && (row.status.is_selectable()
+                            || matches!(row.status,
+                                InvoiceStatus::Done | InvoiceStatus::Error | InvoiceStatus::Ready));
+                        ui.add_enabled_ui(can_select, |ui| {
+                            let mut on = app.selected_worker_force.contains(&row.id);
+                            if ui.checkbox(&mut on, "").changed() {
+                                if on { app.selected_worker_force.insert(row.id); }
+                                else { app.selected_worker_force.remove(&row.id); }
+                            }
+                        });
+                    });
                     tr.col(|ui| {
                         let (icon, text, color) = match row.flow {
                             FlowType::Import => ("📥", "Nhập khẩu", Color32::from_rgb(100, 140, 210)),

@@ -104,6 +104,11 @@ pub struct ToKhaiApp {
     pub notification_popup_open: bool,
     /// Instant của lần cuối fetch invoices + notifications (để tránh spam fetch).
     pub last_user_sync_at: Option<std::time::Instant>,
+
+    // ─── Patch 37.63.1: WORKER force-process selection ───
+    /// IDs invoice WORKER chọn để force xử lý (bỏ qua scheduler).
+    /// CHỈ enable khi scheduler_state = Idle. Khi Running/Sleeping → clear.
+    pub selected_worker_force: HashSet<i64>,
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -301,6 +306,7 @@ impl ToKhaiApp {
             pending_notifications: None,
             notification_popup_open: false,
             last_user_sync_at: None,
+            selected_worker_force: HashSet::new(),
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -574,6 +580,40 @@ impl ToKhaiApp {
         self.push_log(LogLevel::Warn, "⏹ Scheduler WORKER: STOP");
     }
 
+    /// Patch 37.63.1: WORKER user bấm "⚡ Force xử lý đã chọn".
+    /// Chỉ hoạt động khi scheduler_state = Idle. Khi đang chạy (Running/Sleeping) → refuse.
+    /// Force = xử lý ngay các invoice đã tick, không chờ mốc 30 phút.
+    /// Reuse WorkerCmd::Process giống Admin flow: force=true + skip_ecus=false + start=Full.
+    pub fn action_worker_force_process(&mut self) {
+        if self.scheduler_state != WorkerScheduler::Idle {
+            self.flash(
+                "Không thể force khi scheduler đang chạy — bấm Stop trước",
+                Color32::from_rgb(220, 160, 70),
+            );
+            return;
+        }
+        let ids: Vec<i64> = self.filtered_rows()
+            .iter()
+            .filter(|r| self.selected_worker_force.contains(&r.id))
+            .map(|r| r.id)
+            .collect();
+        if ids.is_empty() {
+            self.flash("Chọn ít nhất 1 invoice trong bảng",
+                       Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        self.push_log(LogLevel::Info, format!(
+            "⚡ Worker FORCE: xử lý {} invoice (bỏ qua scheduler 30'/lần)",
+            ids.len()
+        ));
+        // force=true (xoá ai_data_json cũ nếu có), skip_ecus=false (full pipeline),
+        // start_step=Full. Giống flow Admin.
+        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
+            ids, true, false, EcusStartStep::Full,
+        ));
+        self.selected_worker_force.clear();
+    }
+
     /// Patch 37.63: Fetch state + notifications 1 lần (lúc login hoặc startup).
     /// Gọi sync trên UI thread — chấp nhận delay ~1s vì chỉ 1 lần.
     pub fn sync_user_state_once(&mut self) {
@@ -747,6 +787,10 @@ impl ToKhaiApp {
                 // Patch 37.63: Scheduler state change từ worker
                 WorkerMsg::SchedulerStateChanged(new_state) => {
                     self.scheduler_state = new_state;
+                    // Patch 37.63.1: clear force selection khi scheduler rời Idle
+                    if !matches!(new_state, WorkerScheduler::Idle) {
+                        self.selected_worker_force.clear();
+                    }
                     self.push_log(LogLevel::Info, format!(
                         "🕒 Scheduler → {}", new_state.label_vi()
                     ));
