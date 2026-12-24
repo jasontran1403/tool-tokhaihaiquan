@@ -745,6 +745,43 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Patch 37.63.41: Notify backend sau 1 batch ECUS (do WORKER chạy) HOÀN TẤT,
+    /// tính theo từng owner (USER). Backend sẽ:
+    ///   - lưu vào user_notifications (type = "ecus_batch_done")
+    ///   - broadcast WS user.notification tới owner nếu đang online
+    ///   - USER tool nhận → render popup "🏁 Hoàn tất" với stats + first_error
+    ///
+    /// Backend endpoint (TODO): POST /api/worker/notify-ecus-batch-done
+    /// Body: { owner_id, success_count, failed_count,
+    ///         first_error_invoice_no, first_error_message, total_ms }
+    pub fn worker_notify_ecus_batch_done(
+        &self,
+        owner_id: i64,
+        success_count: i32,
+        failed_count: i32,
+        first_error_invoice_no: Option<&str>,
+        first_error_message: Option<&str>,
+        total_ms: i64,
+    ) -> Result<()> {
+        let url = format!("{}/api/worker/notify-ecus-batch-done", self.base_url);
+        let body = serde_json::json!({
+            "owner_id": owner_id,
+            "success_count": success_count,
+            "failed_count": failed_count,
+            "first_error_invoice_no": first_error_invoice_no,
+            "first_error_message": first_error_message,
+            "total_ms": total_ms,
+        });
+        let resp = self.with_auth(self.http.post(&url).json(&body)
+                .timeout(std::time::Duration::from_secs(10)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}: {}", resp.status(),
+                resp.text().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
     /// Patch 37.63.29: POST progress bằng invoice_no (chuỗi) — WORKER local ID có thể
     /// khác backend ID sau upsert_from_backend, nên dùng invoice_no làm key chung.
     pub fn worker_post_progress_by_no(&self, invoice_no: &str,

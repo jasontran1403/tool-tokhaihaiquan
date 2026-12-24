@@ -207,6 +207,16 @@ impl Db {
         Ok(())
     }
 
+    /// Patch 37.63.41: Trả về tất cả invoice_no trong local DB — dùng cho hard reconcile
+    /// sau sync server (xóa local không có trong server response).
+    pub fn list_all_invoice_nos(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT invoice_no FROM invoices")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows { if let Ok(s) = r { out.push(s); } }
+        Ok(out)
+    }
+
     pub fn get_invoice_nos(&self, ids: &[i64]) -> Result<Vec<String>> {
         if ids.is_empty() { return Ok(vec![]); }
         let placeholders = (1..=ids.len()).map(|i| format!("?{}", i)).collect::<Vec<_>>().join(",");

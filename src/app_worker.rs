@@ -592,35 +592,8 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         }
                     });
                     tr.col(|ui| { ui.label(&row.folder_name).on_hover_text(&row.pdf_path); });
-                    tr.col(|ui| {
-                        if row.cross_warning.is_some() || row.status == InvoiceStatus::Warning {
-                            egui::Frame::none()
-                                .fill(Color32::from_rgb(255, 180, 60))
-                                .rounding(4.0)
-                                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("⚠ WARNING — skip ECUS")
-                                        .color(Color32::WHITE).strong().size(12.0));
-                                });
-                        } else if row.status == InvoiceStatus::Done {
-                            if let Some(stt) = &row.so_to_khai {
-                                egui::Frame::none()
-                                    .fill(Color32::from_rgb(90, 180, 110))
-                                    .rounding(4.0)
-                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new(format!("📋 Tờ khai #{}", stt))
-                                            .color(Color32::WHITE).strong().size(12.5));
-                                    });
-                            } else {
-                                let fg = row.status.label_color(is_dark);
-                                ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
-                            }
-                        } else {
-                            let fg = row.status.label_color(is_dark);
-                            ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
-                        }
-                    });
+                    // Patch 37.63.41: dùng chung badge style với USER (Tailwind palette).
+                    tr.col(|ui| { render_status_cell_worker(ui, row, is_dark); });
                     tr.col(|ui| {
                         if let Some(w) = &row.cross_warning {
                             ui.label(RichText::new(format!("🚨 {}", w))
@@ -694,4 +667,86 @@ fn render_worker_empty_state(ui: &mut egui::Ui, is_dark: bool) {
                 );
             });
         });
+}
+
+// Patch 37.63.41: Status cell cho WORKER — copy từ app_user.rs::render_status_cell
+// (Tailwind palette) để UI WORKER & USER đồng nhất badge style.
+fn render_status_cell_worker(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
+    // Warning: số vận đơn/invoice/TBHĐ không khớp
+    if row.cross_warning.is_some() || row.status == InvoiceStatus::Warning {
+        let msg = row.cross_warning.as_deref().unwrap_or("Số vận đơn không khớp");
+        egui::Frame::none()
+            .fill(Color32::from_rgb(120, 53, 15))         // amber-900
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+            .rounding(4.0_f32)
+            .inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+            .show(ui, |ui| {
+                ui.label(RichText::new("⚠ CẢNH BÁO — skip ECUS")
+                    .color(Color32::from_rgb(254, 215, 170)).strong().size(11.5));
+            });
+        ui.label(RichText::new(msg).color(Color32::from_rgb(220, 160, 70)).small());
+        return;
+    }
+    if row.status == InvoiceStatus::Done {
+        let (bg, fg, border) = (
+            Color32::from_rgb(16, 94, 60),
+            Color32::from_rgb(220, 252, 231),
+            Color32::from_rgb(34, 139, 94),
+        );
+        let label = if let Some(stt) = &row.so_to_khai {
+            format!("📋 Tờ khai #{}", stt)
+        } else {
+            "✅ Đã tạo tờ khai".to_string()
+        };
+        egui::Frame::none()
+            .fill(bg).stroke(egui::Stroke::new(1.0_f32, border))
+            .rounding(4.0_f32).inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+            .show(ui, |ui| { ui.label(RichText::new(label).color(fg).strong().size(11.5)); });
+        return;
+    }
+    if row.status == InvoiceStatus::Error {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(127, 29, 29))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(220, 38, 38)))
+            .rounding(4.0_f32).inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+            .show(ui, |ui| {
+                ui.label(RichText::new("❌ Lỗi tạo tờ khai")
+                    .color(Color32::from_rgb(254, 226, 226)).strong().size(11.5));
+            });
+        return;
+    }
+    let (bg, fg, border) = match row.status {
+        InvoiceStatus::Uploaded => (
+            Color32::from_rgb(55, 65, 81),
+            Color32::from_rgb(209, 213, 219),
+            Color32::from_rgb(75, 85, 99),
+        ),
+        InvoiceStatus::Queued | InvoiceStatus::AiProcessing => (
+            Color32::from_rgb(120, 53, 15),
+            Color32::from_rgb(254, 215, 170),
+            Color32::from_rgb(217, 119, 6),
+        ),
+        InvoiceStatus::Ready => (
+            Color32::from_rgb(22, 78, 99),
+            Color32::from_rgb(207, 250, 254),
+            Color32::from_rgb(8, 145, 178),
+        ),
+        InvoiceStatus::EcusProcessing => (
+            Color32::from_rgb(30, 58, 138),
+            Color32::from_rgb(219, 234, 254),
+            Color32::from_rgb(59, 130, 246),
+        ),
+        _ => (
+            Color32::from_rgb(55, 65, 81),
+            Color32::from_rgb(209, 213, 219),
+            Color32::from_rgb(75, 85, 99),
+        ),
+    };
+    egui::Frame::none()
+        .fill(bg).stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(4.0_f32).inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+        .show(ui, |ui| {
+            ui.label(RichText::new(row.status.label_vi()).color(fg).strong().size(11.5));
+        });
+    let _ = is_dark;
 }

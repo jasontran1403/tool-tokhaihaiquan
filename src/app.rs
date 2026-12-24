@@ -1186,6 +1186,21 @@ impl ToKhaiApp {
                 // Trước đây bug: local DB giữ status cũ (queued/ai_processing) khi tool
                 // mở lại → mark_orphans_as_ready reset về uploaded → auto-upload lại →
                 // backend overwrite entity + xóa aiDataJson. Giờ local = mirror server.
+                // Patch 37.63.41: HARD RECONCILE — nếu invoice LOCAL không có trong
+                // server response → xóa local. Fix bug: WORKER reset khi USER offline
+                // → broadcast WS miss → USER login lại vẫn thấy invoice đã xóa.
+                let server_nos: std::collections::HashSet<String> = list.iter()
+                    .map(|s| s.invoice_no.clone()).collect();
+                let local_nos: Vec<String> = self.db.list_all_invoice_nos()
+                    .unwrap_or_default();
+                let to_delete: Vec<String> = local_nos.into_iter()
+                    .filter(|n| !server_nos.contains(n)).collect();
+                if !to_delete.is_empty() {
+                    let n = self.db.delete_by_invoice_nos(&to_delete).unwrap_or(0);
+                    self.push_log(LogLevel::Info, format!(
+                        "🗑 Sync reconcile: xóa {} invoice local không còn trên server", n));
+                }
+
                 for s in &list {
                     let carrier = s.carrier.as_deref().unwrap_or("N/A");
                     let _ = self.db.upsert_from_backend(
@@ -2975,11 +2990,11 @@ impl ToKhaiApp {
             .order(egui::Order::Foreground)
             .fixed_size(window_size)
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-
-                // ── Header: progress mode hiện timer; done mode CHỈ nút X (không timer).
-                ui.horizontal(|ui| {
-                    if !all_done {
+                // Patch 37.63.41: all_done mode — BỎ header row X + bỏ add_space,
+                // "🏁 Hoàn tất" render sát window title để gọn.
+                if !all_done {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("⏱ {}", elapsed))
                             .color(Color32::from_rgb(140, 170, 200)));
                         if let Some(bid) = batch_id {
@@ -2995,22 +3010,17 @@ impl ToKhaiApp {
                         };
                         ui.label(RichText::new(breakdown)
                             .color(Color32::from_rgb(140, 170, 200)));
-                    }
 
-                    // X close button bên phải (cả 2 mode)
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("✕").size(14.0)
-                            .color(Color32::from_rgb(220, 90, 90))).clicked() {
-                            close_now = true;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(RichText::new("✕").size(14.0)
+                                .color(Color32::from_rgb(220, 90, 90))).clicked() {
+                                close_now = true;
+                            }
+                        });
                     });
-                });
-                if !all_done {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(8.0);
-                } else {
-                    ui.add_space(2.0);
                 }
 
                 // ── Patch 37.63.36 → 37.63.38: all_done → render STATS (no detail list, no timer).
@@ -3020,13 +3030,12 @@ impl ToKhaiApp {
                         if m > 0 { format!("{}m {:02}s", m, s) } else { format!("{}s", s) }
                     };
 
-                    // Big center title
+                    // Patch 37.63.41: "🏁 Hoàn tất" sát top (bỏ add_space + bỏ dòng X).
                     ui.vertical_centered(|ui| {
-                        ui.add_space(6.0_f32);
-                        ui.label(RichText::new("🏁  Hoàn tất").size(22.0).strong()
+                        ui.label(RichText::new("🏁  Hoàn tất").size(20.0).strong()
                             .color(Color32::from_rgb(90, 200, 120)));
                     });
-                    ui.add_space(14.0_f32);
+                    ui.add_space(10.0_f32);
 
                     // Grid 2 cột: metric name | value
                     egui::Grid::new("job_result_stats")
@@ -3051,14 +3060,15 @@ impl ToKhaiApp {
                                 .color(Color32::from_rgb(90, 200, 120)));
                             ui.end_row();
 
-                            ui.label(RichText::new("❌ Lỗi")
-                                .size(13.0).color(label_color));
-                            ui.label(RichText::new(err_count.to_string())
-                                .size(val_size).strong()
-                                .color(if err_count > 0 {
-                                    Color32::from_rgb(230, 100, 100)
-                                } else { Color32::from_rgb(140, 150, 170) }));
-                            ui.end_row();
+                            // Patch 37.63.41: chỉ show hàng Lỗi khi err_count > 0
+                            if err_count > 0 {
+                                ui.label(RichText::new("❌ Lỗi")
+                                    .size(13.0).color(label_color));
+                                ui.label(RichText::new(err_count.to_string())
+                                    .size(val_size).strong()
+                                    .color(Color32::from_rgb(230, 100, 100)));
+                                ui.end_row();
+                            }
 
                             if warn_count > 0 {
                                 ui.label(RichText::new("⚠ Cảnh báo")
