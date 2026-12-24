@@ -125,6 +125,31 @@ impl Db {
         }
     }
 
+    /// Patch 37.63.23: sau khi WORKER tool download xong file từ backend về temp local,
+    /// gọi hàm này để update local DB: `folder_path` thành temp dir thật + `pdf_path`
+    /// thành file xlsx/pdf main. Sau đó pipeline ECUS sẽ dùng path thật.
+    pub fn set_download_result(&self, id: i64, folder_path: &str, pdf_path: &str,
+                               extra_files_json: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE invoices SET folder_path = ?1, pdf_path = ?2, extra_files = ?3
+             WHERE id = ?4",
+            params![folder_path, pdf_path, extra_files_json, id],
+        )?;
+        Ok(())
+    }
+
+    /// Patch 37.63.23: trả về IDs của các invoice có folder_path = "backend://..." —
+    /// tức là mới sync từ backend, chưa download file về.
+    pub fn invoices_needing_download(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, invoice_no FROM invoices WHERE folder_path LIKE 'backend://%'"
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows { if let Ok(x) = r { out.push(x); } }
+        Ok(out)
+    }
+
     pub fn delete_by_folder_path(&self, folder_path: &str) -> Result<usize> {
         let n = self.conn.execute("DELETE FROM invoices WHERE folder_path = ?1", params![folder_path])?;
         Ok(n)

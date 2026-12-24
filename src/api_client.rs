@@ -105,6 +105,24 @@ pub struct UserSummary {
     pub processing_invoices: i64,
 }
 
+/// Patch 37.63.23: metadata của 1 file trong invoice (để WORKER biết download).
+#[derive(Debug, Deserialize, Clone)]
+pub struct WorkerInvoiceFileMeta {
+    pub index: i32,
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub size: i64,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct WorkerInvoiceFilesList {
+    pub invoice_no: String,
+    pub flow: String,
+    pub folder_name: String,
+    pub files: Vec<WorkerInvoiceFileMeta>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct DeleteBatchResult {
     pub deleted: usize,
@@ -572,6 +590,36 @@ impl ApiClient {
             .map_err(|e| anyhow!("JSON: {}", e))?;
         if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
         Ok(api.data.unwrap_or_default())
+    }
+
+    /// Patch 37.63.23: WORKER list file metadata của 1 invoice (chuẩn bị download).
+    pub fn worker_list_invoice_files(&self, invoice_no: &str)
+        -> Result<WorkerInvoiceFilesList>
+    {
+        let url = format!("{}/api/worker/invoice/{}/files", self.base_url, invoice_no);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<WorkerInvoiceFilesList> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        api.data.ok_or_else(|| anyhow!("empty data"))
+    }
+
+    /// Patch 37.63.23: WORKER download 1 file (raw bytes) của invoice theo index.
+    pub fn worker_download_file(&self, invoice_no: &str, index: i32) -> Result<Vec<u8>> {
+        let url = format!("{}/api/worker/invoice/{}/file/{}",
+            self.base_url, invoice_no, index);
+        let resp = self.with_auth(self.http.get(&url).timeout(Duration::from_secs(300)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}: {}",
+                resp.status(),
+                resp.text().unwrap_or_default()));
+        }
+        let bytes = resp.bytes().map_err(|e| anyhow!("bytes: {}", e))?;
+        Ok(bytes.to_vec())
     }
 
     /// Patch 37.63.19: USER fetch AI data JSON của 1 invoice. Click badge folder (khi

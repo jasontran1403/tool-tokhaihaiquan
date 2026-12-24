@@ -170,8 +170,11 @@ pub fn spawn() -> Worker {
     let stopped_clone = stopped.clone();
     let active_clone = active_batch_ids.clone();
     let user_id_clone = user_id_handle.clone();
+    // Patch 37.63.23: clone cmd_tx cho worker tự enqueue cmd mới (ví dụ DownloadAndRunEcus
+    // sau khi tải xong file, self-enqueue WorkerCmd::Process để chạy pipeline ECUS).
+    let cmd_tx_self = cmd_tx.clone();
     thread::Builder::new().name("worker".into())
-        .spawn(move || run_loop(cmd_rx, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone, user_id_clone))
+        .spawn(move || run_loop(cmd_rx, cmd_tx_self, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone, user_id_clone))
         .expect("spawn worker");
 
     Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids, user_id_handle }
@@ -179,6 +182,7 @@ pub fn spawn() -> Worker {
 
 fn run_loop(
     cmd_rx: Receiver<WorkerCmd>,
+    cmd_tx_self: Sender<WorkerCmd>,
     msg_tx: Sender<WorkerMsg>,
     overlay: Arc<Mutex<OverlaySnapshot>>,
     token_handle: std::sync::Arc<std::sync::RwLock<Option<String>>>,
@@ -590,6 +594,34 @@ fn run_loop(
                     }
                 }
                 let _ = msg_tx.send(WorkerMsg::AllChanged);
+            }
+
+            WorkerCmd::DownloadFiles(ids) => {
+                // Patch 37.63.23: chỉ download, không trigger ECUS.
+                if let Some(api_ref) = api.as_ref() {
+                    api_ref.set_token(token_handle.read().unwrap().clone());
+                }
+                if let Some(api_c) = api.as_ref() {
+                    let _ = do_download_files(&db, api_c, &ids, &msg_tx);
+                    let _ = msg_tx.send(WorkerMsg::AllChanged);
+                }
+            }
+
+            WorkerCmd::DownloadAndRunEcus(ids) => {
+                if let Some(api_ref) = api.as_ref() {
+                    api_ref.set_token(token_handle.read().unwrap().clone());
+                }
+                if let Some(api_c) = api.as_ref() {
+                    let ok_ids = do_download_files(&db, api_c, &ids, &msg_tx);
+                    let _ = msg_tx.send(WorkerMsg::AllChanged);
+                    if !ok_ids.is_empty() {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                            message: format!("▶ Bắt đầu ECUS automation cho {} invoice",
+                                ok_ids.len()) });
+                        let _ = cmd_tx_self.send(WorkerCmd::Process(
+                            ok_ids, false, false, crate::models::EcusStartStep::Full));
+                    }
+                }
             }
 
             WorkerCmd::WorkerTriggerSubmit(invoice_nos) => {
@@ -1243,4 +1275,94 @@ fn handle_ecus_stage(
     let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![]));
     let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
         message: "──── Kết thúc đợt xử lý ────".into() });
+}
+/// Patch 37.63.23: tải file từ backend về temp local cho các invoice. Trả về list ID
+/// đã download thành công (hoặc đã có file sẵn từ trước). Dùng chung bởi handlers
+/// `DownloadFiles` (auto prefetch) và `DownloadAndRunEcus` (user bấm Tạo tờ khai).
+fn do_download_files(
+    db: &Db,
+    api: &ApiClient,
+    ids: &[i64],
+    msg_tx: &Sender<WorkerMsg>,
+) -> Vec<i64> {
+    let mut ok_ids: Vec<i64> = Vec::new();
+    for id in ids {
+        let inv = match db.get_invoice(*id) {
+            Ok(Some(i)) => i,
+            _ => continue,
+        };
+        // Đã có file local → skip download, coi như xong.
+        if !inv.folder_path.starts_with("backend://") {
+            ok_ids.push(*id);
+            continue;
+        }
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("⬇ Tải file invoice {}...", inv.invoice_no) });
+        let meta = match api.worker_list_invoice_files(&inv.invoice_no) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                    message: format!("❌ List files {} fail: {}", inv.invoice_no, e) });
+                continue;
+            }
+        };
+        let temp_root = std::env::temp_dir()
+            .join("tokhai_tool")
+            .join("ecus_dl")
+            .join(&inv.invoice_no);
+        if let Err(e) = std::fs::create_dir_all(&temp_root) {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ Tạo folder {} fail: {}", temp_root.display(), e) });
+            continue;
+        }
+        let mut main_file: Option<std::path::PathBuf> = None;
+        let mut extras: Vec<serde_json::Value> = Vec::new();
+        let mut ok = true;
+        for f in &meta.files {
+            match api.worker_download_file(&inv.invoice_no, f.index) {
+                Ok(bytes) => {
+                    let fp = temp_root.join(&f.name);
+                    if let Err(e) = std::fs::write(&fp, &bytes) {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                            message: format!("❌ Ghi {} fail: {}", f.name, e) });
+                        ok = false; break;
+                    }
+                    match f.role.as_str() {
+                        "MAIN" | "XLSX" if main_file.is_none() => {
+                            main_file = Some(fp.clone());
+                        }
+                        _ => {}
+                    }
+                    if f.role != "MAIN" && f.role != "XLSX" {
+                        extras.push(serde_json::json!({
+                            "role": f.role,
+                            "path": fp.to_string_lossy()
+                        }));
+                    }
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                        message: format!("❌ Download {} #{} fail: {}",
+                            inv.invoice_no, f.index, e) });
+                    ok = false; break;
+                }
+            }
+        }
+        if !ok { continue; }
+        let folder_str = temp_root.to_string_lossy().to_string();
+        let pdf_str = main_file.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let extras_json = if extras.is_empty() { None }
+            else { Some(serde_json::to_string(&extras).unwrap_or_default()) };
+        if let Err(e) = db.set_download_result(*id, &folder_str, &pdf_str,
+                extras_json.as_deref()) {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ Update DB inv={} fail: {}", inv.invoice_no, e) });
+        } else {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                message: format!("✓ Tải {} file invoice {} → {}",
+                    meta.files.len(), inv.invoice_no, folder_str) });
+            ok_ids.push(*id);
+        }
+    }
+    ok_ids
 }

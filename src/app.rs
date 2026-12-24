@@ -954,34 +954,18 @@ impl ToKhaiApp {
                        Color32::from_rgb(220, 160, 70));
             return;
         }
-        // Pre-flight: kiểm tra folder_path. Nếu là placeholder backend:// → báo lỗi.
-        let mut missing: Vec<String> = Vec::new();
-        for id in &ids {
-            if let Ok(Some(inv)) = self.db.get_invoice(*id) {
-                if inv.folder_path.starts_with("backend://") {
-                    missing.push(inv.invoice_no);
-                }
-            }
-        }
-        if !missing.is_empty() {
-            self.push_log(LogLevel::Error, format!(
-                "❌ {} invoice có file ở backend chưa download về máy: {}",
-                missing.len(), missing.join(", ")
-            ));
-            self.push_log(LogLevel::Warn,
-                "⚠ Phase sau sẽ thêm cơ chế WORKER download file từ backend. \
-                 Hiện tại chỉ chạy được nếu file có sẵn trên máy WORKER.");
-            self.flash(format!("Thiếu file local cho {} invoice — xem log", missing.len()),
-                       Color32::from_rgb(220, 90, 90));
-            return;
-        }
-        // File có đủ local → chạy ECUS pipeline: skip_ecus=false (full), force=false
+        // Patch 37.63.23: Gửi DownloadAndRunEcus — worker thread sẽ tự download file
+        // nào còn ở backend (folder_path = "backend://...") TRƯỚC khi chạy ECUS, rồi
+        // self-enqueue Process. File đã prefetched trước đó thì skip download luôn.
+        let n_need_dl = ids.iter().filter(|id| {
+            self.db.get_invoice(**id).ok().flatten()
+                .map(|r| r.folder_path.starts_with("backend://")).unwrap_or(false)
+        }).count();
         self.push_log(LogLevel::Info, format!(
-            "▶ Bắt đầu tạo tờ khai cho {} invoice (chạy ECUS5 automation)", ids.len()
+            "▶ Bắt đầu tạo tờ khai cho {} invoice ({} cần tải file về)",
+            ids.len(), n_need_dl
         ));
-        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
-            ids, false, false, EcusStartStep::Full,
-        ));
+        let _ = self.worker.cmd_tx.send(WorkerCmd::DownloadAndRunEcus(ids));
         self.selected_worker_force.clear();
     }
 
@@ -1130,6 +1114,19 @@ impl ToKhaiApp {
                         inserted, updated, list.len()
                     ));
                     self.reload_rows();
+                    // Patch 37.63.23: ngay sau sync, nếu có invoice chưa có file local
+                    // (folder_path = "backend://...") → tự động prefetch file (chỉ
+                    // download, KHÔNG trigger ECUS). Khi user bấm "Tạo tờ khai" sau đó,
+                    // file đã có sẵn → chạy nhanh.
+                    if let Ok(need_dl) = self.db.invoices_needing_download() {
+                        if !need_dl.is_empty() {
+                            let dl_ids: Vec<i64> = need_dl.iter().map(|(id, _)| *id).collect();
+                            self.push_log(LogLevel::Info, format!(
+                                "⬇ Tự động tải file về máy cho {} invoice mới...", dl_ids.len()
+                            ));
+                            let _ = self.worker.cmd_tx.send(WorkerCmd::DownloadFiles(dl_ids));
+                        }
+                    }
                 } else if list.is_empty() {
                     // Patch 37.63.15: luôn log để user biết sync CHẠY mà backend trống
                     self.push_log(LogLevel::Info,

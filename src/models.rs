@@ -431,6 +431,13 @@ pub enum WorkerCmd {
     /// Patch 37.63.18: WORKER trigger backend submit AI cho các invoice đã upload.
     /// Không upload file (file đã trên backend). Backend tự tạo batch + submitAsync.
     WorkerTriggerSubmit(Vec<String>),
+
+    /// Patch 37.63.23: Chỉ download file từ backend vào temp dir local + update DB.
+    /// KHÔNG trigger ECUS. Dùng cho auto-prefetch sau sync (khi file mới có trên server).
+    DownloadFiles(Vec<i64>),
+    /// Patch 37.63.23: Download (nếu chưa có) + self-enqueue Process chạy ECUS automation.
+    /// Dùng khi user bấm "Tạo tờ khai".
+    DownloadAndRunEcus(Vec<i64>),
 }
 
 #[derive(Debug, Clone)]
