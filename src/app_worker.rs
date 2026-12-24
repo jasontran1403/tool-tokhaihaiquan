@@ -274,11 +274,12 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                             });
                             ui.add_space(4.0);
 
-                            // Patch 37.63.20: nút "▶ Tạo tờ khai" cho các invoice READY (AI đã
-                            // trích xuất xong, chờ ECUS automation). Số đếm = invoice ready
-                            // trong selection, không phải tổng selection.
+                            // Patch 37.63.20 → 37.63.26: nút "▶ Tạo tờ khai" cho invoice READY
+                            // (AI đã trích xuất xong) + ERROR (retry sau fail). Số đếm =
+                            // invoice đủ điều kiện trong selection.
                             let n_ready: usize = app.filtered_rows().iter()
-                                .filter(|r| r.status == InvoiceStatus::Ready
+                                .filter(|r| matches!(r.status,
+                                    InvoiceStatus::Ready | InvoiceStatus::Error)
                                     && app.selected_worker_force.contains(&r.id))
                                 .count();
                             ui.add_enabled_ui(n_ready > 0, |ui| {

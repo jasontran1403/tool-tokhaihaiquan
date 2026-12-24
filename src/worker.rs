@@ -1297,6 +1297,46 @@ fn do_download_files(
         // Đã có file local → skip download file. Nhưng VẪN kiểm tra ai_data_json
         // (có thể đã download file từ phase trước, chưa có ai_data). Patch 37.63.24.
         if !inv.folder_path.starts_with("backend://") {
+            // Patch 37.63.26: nếu xlsx_path còn trống (download trước Phase 26 không set
+            // xlsx_path), re-scan folder tìm file .xlsx + update DB. Pipeline ECUS sẽ
+            // pick được file.
+            if inv.xlsx_path.is_none() {
+                let folder = std::path::Path::new(&inv.folder_path);
+                if folder.is_dir() {
+                    let mut found_xlsx: Option<std::path::PathBuf> = None;
+                    let mut found_pdf: Option<std::path::PathBuf> = None;
+                    if let Ok(entries) = std::fs::read_dir(folder) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            let ext = p.extension()
+                                .map(|x| x.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            if ext == "xlsx" && found_xlsx.is_none() {
+                                found_xlsx = Some(p.clone());
+                            } else if ext == "pdf" && found_pdf.is_none() {
+                                found_pdf = Some(p.clone());
+                            }
+                        }
+                    }
+                    if let Some(xlsx) = found_xlsx {
+                        let xlsx_str = xlsx.to_string_lossy().to_string();
+                        let pdf_str = found_pdf
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| inv.pdf_path.clone());
+                        if let Err(e) = db.set_download_result(*id, &inv.folder_path,
+                                &pdf_str, Some(&xlsx_str), None) {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("⚠ Update xlsx_path {} fail: {}",
+                                    inv.invoice_no, e) });
+                        } else {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("🔍 Scan folder: xlsx = {}",
+                                    xlsx.file_name().map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default()) });
+                        }
+                    }
+                }
+            }
             if inv.ai_data_json.is_none() {
                 match api.worker_get_invoice_ai_data_raw(&inv.invoice_no) {
                     Ok(Some(json)) => {
@@ -1340,6 +1380,8 @@ fn do_download_files(
             continue;
         }
         let mut main_file: Option<std::path::PathBuf> = None;
+        let mut xlsx_file: Option<std::path::PathBuf> = None;
+        let mut pdf_file: Option<std::path::PathBuf> = None;
         let mut extras: Vec<serde_json::Value> = Vec::new();
         let mut ok = true;
         for f in &meta.files {
@@ -1351,6 +1393,15 @@ fn do_download_files(
                             message: format!("❌ Ghi {} fail: {}", f.name, e) });
                         ok = false; break;
                     }
+                    // Patch 37.63.26: detect theo extension để set đúng xlsx_path / pdf_path.
+                    // EXPORT: MAIN thường là .xlsx "HANG XUAT..." → set xlsx_path.
+                    // IMPORT: MAIN là .pdf SCI; xlsx riêng ở extras "HANG NHAP..." → set xlsx_path.
+                    let is_xlsx = fp.extension()
+                        .map(|e| e.eq_ignore_ascii_case("xlsx")).unwrap_or(false);
+                    let is_pdf = fp.extension()
+                        .map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false);
+                    if is_xlsx && xlsx_file.is_none() { xlsx_file = Some(fp.clone()); }
+                    if is_pdf && pdf_file.is_none() { pdf_file = Some(fp.clone()); }
                     match f.role.as_str() {
                         "MAIN" | "XLSX" if main_file.is_none() => {
                             main_file = Some(fp.clone());
@@ -1374,11 +1425,17 @@ fn do_download_files(
         }
         if !ok { continue; }
         let folder_str = temp_root.to_string_lossy().to_string();
-        let pdf_str = main_file.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        // pdf_path: ưu tiên file .pdf, fallback main
+        let pdf_str = pdf_file.clone()
+            .or_else(|| main_file.clone())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // xlsx_path: ưu tiên file .xlsx explicit
+        let xlsx_str = xlsx_file.as_ref().map(|p| p.to_string_lossy().to_string());
         let extras_json = if extras.is_empty() { None }
             else { Some(serde_json::to_string(&extras).unwrap_or_default()) };
         if let Err(e) = db.set_download_result(*id, &folder_str, &pdf_str,
-                extras_json.as_deref()) {
+                xlsx_str.as_deref(), extras_json.as_deref()) {
             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
                 message: format!("❌ Update DB inv={} fail: {}", inv.invoice_no, e) });
             continue;

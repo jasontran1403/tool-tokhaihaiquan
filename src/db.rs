@@ -129,11 +129,13 @@ impl Db {
     /// gọi hàm này để update local DB: `folder_path` thành temp dir thật + `pdf_path`
     /// thành file xlsx/pdf main. Sau đó pipeline ECUS sẽ dùng path thật.
     pub fn set_download_result(&self, id: i64, folder_path: &str, pdf_path: &str,
+                               xlsx_path: Option<&str>,
                                extra_files_json: Option<&str>) -> Result<()> {
         self.conn.execute(
-            "UPDATE invoices SET folder_path = ?1, pdf_path = ?2, extra_files = ?3
-             WHERE id = ?4",
-            params![folder_path, pdf_path, extra_files_json, id],
+            "UPDATE invoices SET folder_path = ?1, pdf_path = ?2, xlsx_path = ?3,
+                                 extra_files = ?4
+             WHERE id = ?5",
+            params![folder_path, pdf_path, xlsx_path, extra_files_json, id],
         )?;
         Ok(())
     }

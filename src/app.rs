@@ -950,14 +950,24 @@ impl ToKhaiApp {
                        Color32::from_rgb(220, 160, 70));
             return;
         }
+        // Patch 37.63.26: cho phép retry invoice Error (lỗi ECUS lần trước, có thể do
+        // thiếu file xlsx đã fix ở phase 26). Pipeline sẽ reset status trong batch.
         let ids: Vec<i64> = self.filtered_rows().iter()
-            .filter(|r| r.status == InvoiceStatus::Ready
+            .filter(|r| matches!(r.status, InvoiceStatus::Ready | InvoiceStatus::Error)
                 && self.selected_worker_force.contains(&r.id))
             .map(|r| r.id).collect();
         if ids.is_empty() {
-            self.flash("Không có invoice Ready nào được chọn",
+            self.flash("Không có invoice Ready/Error nào được chọn",
                        Color32::from_rgb(220, 160, 70));
             return;
+        }
+        // Reset status Error → Ready cho các invoice được retry
+        for id in &ids {
+            if let Ok(Some(inv)) = self.db.get_invoice(*id) {
+                if inv.status == InvoiceStatus::Error {
+                    let _ = self.db.set_status(*id, InvoiceStatus::Ready, None, None, None);
+                }
+            }
         }
         // Patch 37.63.23: Gửi DownloadAndRunEcus — worker thread sẽ tự download file
         // nào còn ở backend (folder_path = "backend://...") TRƯỚC khi chạy ECUS, rồi
