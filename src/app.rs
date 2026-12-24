@@ -140,6 +140,11 @@ pub struct ToKhaiApp {
     /// Dialog setup: (delay_min_str, start_min_str, error_msg). None = chưa mở.
     pub scheduler_setup_dialog: Option<(String, String, Option<String>)>,
 
+    // ─── Patch 37.63.36: flag track viewport AlwaysOnTop khi có job session chạy ───
+    /// True khi đã send ViewportCommand::WindowLevel(AlwaysOnTop). Dùng để tránh
+    /// gửi command lặp mỗi frame + biết khi nào phải trả về Normal.
+    pub session_viewport_pinned: bool,
+
     // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
     /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
     /// để kéo tool WORKER ra foreground (ECUS5 window đang active).
@@ -402,6 +407,7 @@ impl ToKhaiApp {
             ai_data_rx: None,
             pending_focus_request: false,
             scheduler_setup_dialog: None,
+            session_viewport_pinned: false,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -1693,14 +1699,9 @@ impl ToKhaiApp {
                 }
             }
         }
-        // Auto-close session modal 5s sau khi hoàn tất
-        if let Some(s) = self.current_session.as_ref() {
-            if let Some(end) = s.finished_at {
-                if end.elapsed().as_secs() >= 5 {
-                    self.current_session = None;
-                }
-            }
-        }
+        // Patch 37.63.36: BỎ auto-close 5s — user cần đọc kết quả (STT, lỗi).
+        // Modal chỉ đóng khi user bấm "✓ Đóng" hoặc nút X.
+        // (Trước đây 5s quá ngắn, body stale phase labels → UX khó hiểu.)
     }
 
     // ───────── Actions ─────────
@@ -2819,7 +2820,22 @@ impl ToKhaiApp {
     /// Show cả AI phase (batch Anthropic) + ECUS automation phase trong cùng 1 card.
     /// Có nút "Chi tiết" expand ra list per-invoice: status, time, error.
     pub fn ui_job_session_modal(&mut self, ctx: &egui::Context) {
-        if self.current_session.is_none() { return; }
+        // Patch 37.63.36: pin / unpin cửa sổ tool AlwaysOnTop theo session state.
+        //   - có session + chưa pin → pin + Focus (user thấy progress trên ECUS5)
+        //   - hết session + đang pin → trả về Normal (user tiếp tục dùng app khác)
+        let has_session = self.current_session.is_some();
+        if has_session && !self.session_viewport_pinned {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.session_viewport_pinned = true;
+        } else if !has_session && self.session_viewport_pinned {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal));
+            self.session_viewport_pinned = false;
+        }
+
+        if !has_session { return; }
 
         let mut close_now = false;
         let mut toggle_details = false;
@@ -2877,13 +2893,64 @@ impl ToKhaiApp {
             (xk, nk)
         };
 
-        // Patch 37.63.31: Position top-right (cách top+right 50px) + always on top layer.
+        // Patch 37.63.36: khi all_done — precompute summary (count + STT list)
+        // để render body kết quả rõ ràng thay vì giữ nguyên progress phase labels.
+        let (done_count, err_count, warn_count, stt_lines): (usize, usize, usize, Vec<(String, String, Color32)>) = {
+            let mut done = 0usize;
+            let mut err = 0usize;
+            let mut warn = 0usize;
+            let mut lines: Vec<(String, String, Color32)> = Vec::new();
+            for id in &session_ids {
+                if let Some(r) = self.rows_all.iter().find(|r| r.id == *id) {
+                    match r.status {
+                        InvoiceStatus::Done => {
+                            done += 1;
+                            let label = match &r.so_to_khai {
+                                Some(stt) => format!("📋 Tờ khai #{}", stt),
+                                None => "✅ Đã tạo".to_string(),
+                            };
+                            lines.push((r.invoice_no.clone(), label, Color32::from_rgb(90, 180, 110)));
+                        }
+                        InvoiceStatus::Error => {
+                            err += 1;
+                            let msg = r.error_message.clone()
+                                .unwrap_or_else(|| "Lỗi không rõ".to_string());
+                            lines.push((r.invoice_no.clone(), format!("❌ {}", msg),
+                                Color32::from_rgb(230, 100, 100)));
+                        }
+                        InvoiceStatus::Warning => {
+                            warn += 1;
+                            lines.push((r.invoice_no.clone(),
+                                "⚠ Cảnh báo cross-check".to_string(),
+                                Color32::from_rgb(230, 170, 60)));
+                        }
+                        _ => {
+                            lines.push((r.invoice_no.clone(),
+                                format!("… {}", r.status.label_vi()),
+                                Color32::GRAY));
+                        }
+                    }
+                }
+            }
+            (done, err, warn, lines)
+        };
+
+        // Patch 37.63.36: khi done → modal rộng hơn + title đổi màu.
+        let window_size = if all_done {
+            [520.0_f32, 100.0_f32 + (stt_lines.len() as f32 * 26.0_f32).min(400.0_f32)]
+        } else if show_details {
+            [560.0_f32, 480.0_f32]
+        } else {
+            [460.0_f32, 300.0_f32]
+        };
+
+        // Patch 37.63.31 → 37.63.36: Position top-right (cách top+right 50px) + always on top layer.
         // User cần thấy progress popup khi ECUS5 là active window.
         egui::Window::new(title)
             .collapsible(false).resizable(false)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-50.0_f32, 50.0_f32))
             .order(egui::Order::Foreground)
-            .fixed_size(if show_details { [560.0, 480.0] } else { [460.0, 300.0] })
+            .fixed_size(window_size)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
@@ -2917,6 +2984,82 @@ impl ToKhaiApp {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(8.0);
+
+                // ── Patch 37.63.36: khi all_done → render SUMMARY RESULT thay vì
+                // giữ AI/ECUS progress labels (vì chúng thành stale data gây rối).
+                if all_done {
+                    // Dòng tổng kết với 3 pill
+                    ui.horizontal_wrapped(|ui| {
+                        if done_count > 0 {
+                            ui.add(egui::Label::new(RichText::new(
+                                format!("✅ {} thành công", done_count))
+                                .size(14.5).strong()
+                                .background_color(Color32::from_rgb(16, 94, 60))
+                                .color(Color32::from_rgb(220, 252, 231))));
+                        }
+                        if err_count > 0 {
+                            ui.add_space(6.0_f32);
+                            ui.add(egui::Label::new(RichText::new(
+                                format!("❌ {} lỗi", err_count))
+                                .size(14.5).strong()
+                                .background_color(Color32::from_rgb(127, 29, 29))
+                                .color(Color32::from_rgb(254, 226, 226))));
+                        }
+                        if warn_count > 0 {
+                            ui.add_space(6.0_f32);
+                            ui.add(egui::Label::new(RichText::new(
+                                format!("⚠ {} cảnh báo", warn_count))
+                                .size(14.5).strong()
+                                .background_color(Color32::from_rgb(120, 53, 15))
+                                .color(Color32::from_rgb(254, 215, 170))));
+                        }
+                    });
+
+                    ui.add_space(10.0_f32);
+                    ui.separator();
+                    ui.add_space(6.0_f32);
+                    ui.label(RichText::new("Chi tiết từng hồ sơ:")
+                        .size(12.5).color(Color32::from_rgb(140, 150, 170)));
+                    ui.add_space(4.0_f32);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0_f32)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (inv_no, label, color) in &stt_lines {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(format!("#{}", inv_no))
+                                            .size(12.5).monospace()
+                                            .color(Color32::from_rgb(170, 180, 200))));
+                                    ui.separator();
+                                    ui.label(RichText::new(label).size(12.5)
+                                        .color(*color).strong());
+                                });
+                                ui.add_space(2.0_f32);
+                            }
+                        });
+
+                    ui.add_space(12.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(
+                                    RichText::new("✓ Đóng").size(13.5).strong()
+                                        .color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(34, 139, 94))
+                                    .min_size(egui::vec2(110.0_f32, 32.0_f32))
+                                    .rounding(6.0_f32))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked() { close_now = true; }
+                            ui.add_space(8.0_f32);
+                            ui.label(RichText::new("Không tự đóng — bấm Đóng khi xem xong")
+                                .size(11.0).color(Color32::GRAY).italics());
+                        });
+                    });
+
+                    // KHÔNG render tiếp AI/ECUS blocks → return early khỏi body closure
+                    return;
+                }
 
                 // ── AI phase (Patch 37.36)
                 // Anthropic Batches API trả kết quả toàn bộ batch 1 lần (không stream per-item),
