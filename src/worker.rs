@@ -1232,11 +1232,10 @@ fn handle_ecus_stage(
                 step: step_name.clone(), step_idx: s_idx,
                 step_total: step_total_estimate, step_data,
             });
-            // Patch 37.63.7: POST progress tới backend để relay WS cho USER.
-            // Fire-and-forget: lỗi chỉ log, không ảnh hưởng automation.
+            // Patch 37.63.7 → 37.63.29: POST progress by invoice_no (local ID ≠ backend ID).
             if let Some(api) = api_ref {
-                if let Err(e) = api.worker_post_progress(
-                    inv_id_c, &step_name, pct, "ecus_processing")
+                if let Err(e) = api.worker_post_progress_by_no(
+                    &inv_no_c, &step_name, pct, "ecus_processing")
                 {
                     tracing::debug!("worker_post_progress fail (ignored): {}", e);
                 }
@@ -1256,9 +1255,23 @@ fn handle_ecus_stage(
                 let _ = db.set_status(inv.id, InvoiceStatus::Done,
                     Some("save_draft"), Some(100.0), None);
                 let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
-                // Patch 37.63.9: POST final status về backend → USER có thể xóa lại
+                // Patch 37.63.9 → 37.63.30: POST mark-done với so_to_khai để backend
+                // chắc chắn chuyển status + broadcast WS cho USER update UI.
                 if let Some(api) = api_ref {
-                    let _ = api.worker_post_progress(inv.id, "save_draft", 100.0, "done");
+                    let stt = result.so_to_khai.as_deref();
+                    match api.worker_mark_done_by_no(&inv.invoice_no, stt) {
+                        Ok(_) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("✓ Backend sync done {} (STT: {})",
+                                    inv.invoice_no, stt.unwrap_or("?")) });
+                        }
+                        Err(e) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("⚠ Backend mark-done {} fail: {} \
+                                    (USER có thể vẫn thấy 'chờ tạo tờ khai')",
+                                    inv.invoice_no, e) });
+                        }
+                    }
                 }
                 let stt_suffix = result.so_to_khai
                     .as_ref()
@@ -1273,9 +1286,10 @@ fn handle_ecus_stage(
                 let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
                     Some(&err_msg));
                 let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
-                // Patch 37.63.9: POST error status về backend
+                // Patch 37.63.9 → 37.63.29: POST error by invoice_no
                 if let Some(api) = api_ref {
-                    let _ = api.worker_post_progress(inv.id, "error", 0.0, "error");
+                    let _ = api.worker_post_progress_by_no(&inv.invoice_no,
+                        "error", 0.0, "error");
                 }
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
                     message: format!("❌ {} lỗi ECUS: {}", inv.invoice_no, err_msg) });

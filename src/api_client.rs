@@ -711,9 +711,45 @@ impl ApiClient {
         Ok(api.data.unwrap_or_default())
     }
 
+    /// Patch 37.63.30: Mark done + lưu số tờ khai khi ECUS automation xong.
+    /// Backend set status=done + broadcast WS cho USER update UI.
+    pub fn worker_mark_done_by_no(&self, invoice_no: &str,
+                                  so_to_khai: Option<&str>) -> Result<()> {
+        let url = format!("{}/api/worker/invoice/by-no/{}/mark-done",
+            self.base_url, invoice_no);
+        let body = serde_json::json!({ "so_to_khai": so_to_khai.unwrap_or("") });
+        let resp = self.with_auth(self.http.post(&url).json(&body)
+                .timeout(std::time::Duration::from_secs(10)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}: {}", resp.status(),
+                resp.text().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    /// Patch 37.63.29: POST progress bằng invoice_no (chuỗi) — WORKER local ID có thể
+    /// khác backend ID sau upsert_from_backend, nên dùng invoice_no làm key chung.
+    pub fn worker_post_progress_by_no(&self, invoice_no: &str,
+                                      step: &str, pct: f32, stage: &str) -> Result<()> {
+        let url = format!("{}/api/worker/invoice/by-no/{}/progress",
+            self.base_url, invoice_no);
+        let body = serde_json::json!({
+            "step": step, "pct": pct, "stage": stage, "message": null
+        });
+        let resp = self.with_auth(self.http.post(&url).json(&body)
+                .timeout(std::time::Duration::from_secs(5)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
     /// Patch 37.63.7: WORKER tool POST progress ECUS automation lên backend
     /// → backend broadcast WS → USER tool realtime update.
     /// Fire-and-forget: lỗi chỉ log, không panic (progress không critical).
+    #[deprecated(note = "Dùng worker_post_progress_by_no — backend ID ≠ local ID")]
     pub fn worker_post_progress(&self, invoice_id: i64,
                                 step: &str, pct: f32, stage: &str) -> Result<()> {
         let url = format!("{}/api/worker/invoice/{}/progress", self.base_url, invoice_id);

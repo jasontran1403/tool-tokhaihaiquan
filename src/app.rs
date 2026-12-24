@@ -136,6 +136,11 @@ pub struct ToKhaiApp {
     /// Instant lần cuối sync_worker_state_once chạy (dùng để poll mỗi 30s).
     pub last_worker_sync_at: Option<std::time::Instant>,
 
+    // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
+    /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
+    /// để kéo tool WORKER ra foreground (ECUS5 window đang active).
+    pub pending_focus_request: bool,
+
     // ─── Patch 37.63.19: USER AI data JSON viewer dialog ───
     /// Dialog xem JSON AI data (click vào folder badge khi has_ai_data=true).
     /// (invoice_no, data đã fetch | None = đang loading | Some(Err) = lỗi)
@@ -391,6 +396,7 @@ impl ToKhaiApp {
             last_worker_sync_at: None,
             ai_data_dialog: None,
             ai_data_rx: None,
+            pending_focus_request: false,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -1028,6 +1034,10 @@ impl ToKhaiApp {
             "▶ Bắt đầu tạo tờ khai cho {} invoice ({} cần tải file về)",
             ids.len(), n_need_dl
         ));
+        // Patch 37.63.29: mở popup tiến trình JOB (session modal) cho WORKER.
+        // Reset stop flag + create session với skip_ecus=false (chạy ECUS full).
+        self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.current_session = Some(JobSession::new(ids.clone(), false));
         let _ = self.worker.cmd_tx.send(WorkerCmd::DownloadAndRunEcus(ids));
         self.selected_worker_force.clear();
     }
@@ -1396,6 +1406,12 @@ impl ToKhaiApp {
                             s.finished_at = Some(std::time::Instant::now());
                         }
                     }
+                    // Patch 37.63.30: pipeline ECUS vừa xong → yêu cầu kéo tool WORKER
+                    // ra foreground (ECUS5 đang là active window → user cần thấy popup
+                    // kết quả JOB của tool).
+                    if self.ui_role == UiRole::Worker {
+                        self.pending_focus_request = true;
+                    }
                 }
                 // Patch 37.63: Scheduler state change từ worker
                 WorkerMsg::SchedulerStateChanged(new_state) => {
@@ -1498,6 +1514,11 @@ impl ToKhaiApp {
                                     "🤖 AI xong → tự chạy ECUS cho {} invoice",
                                     ready_ids.len()
                                 ));
+                                // Patch 37.63.29: mở popup tiến trình JOB cho auto ECUS.
+                                self.worker.stopped.store(false,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                self.current_session = Some(
+                                    JobSession::new(ready_ids.clone(), false));
                                 let _ = self.worker.cmd_tx.send(
                                     WorkerCmd::DownloadAndRunEcus(ready_ids));
                             }
@@ -4087,6 +4108,23 @@ impl eframe::App for ToKhaiApp {
         self.try_user_auto_upload();
         // Patch 37.63.19: USER ai_data dialog fetch result drain
         self.drain_ai_data_result();
+        // Patch 37.63.30: kéo tool ra foreground sau khi ECUS xong (user cần thấy popup
+        // kết quả JOB thay vì bị ECUS5 che).
+        if self.pending_focus_request {
+            self.pending_focus_request = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop));
+            // Sau 300ms sẽ reset về Normal (tránh tool luôn luôn on-top)
+            let ctx_clone = ctx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                ctx_clone.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal));
+                ctx_clone.request_repaint();
+            });
+        }
 
         // Auth gate: nếu chưa đăng nhập → show auth screens, không render main UI
         if self.auth.is_none() {
