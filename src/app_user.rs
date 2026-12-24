@@ -586,13 +586,16 @@ fn render_status_cell(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
                         .color(Color32::WHITE).strong().size(12.5));
                 });
         } else {
-            // Patch 37.63.4: label chính xác — backend Done = AI xong, chưa biết ECUS
+            // Patch 37.63.32: status=done nghĩa là WORKER đã tạo tờ khai + mark done.
+            // Nếu không có so_to_khai (tool không đọc được STT) → vẫn hiện "Đã tạo tờ khai"
+            // nhưng xanh nhạt hơn để phân biệt với có STT. KHÔNG hiện "AI đã trích xuất"
+            // (sai nghĩa — status=done không còn là ready/ai-done nữa).
             egui::Frame::none()
-                .fill(Color32::from_rgb(90, 160, 230))
+                .fill(Color32::from_rgb(90, 180, 110))
                 .rounding(4.0)
                 .inner_margin(egui::Margin::symmetric(8.0, 2.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("✅ AI đã trích xuất")
+                    ui.label(RichText::new("✅ Đã tạo tờ khai")
                         .color(Color32::WHITE).strong().size(12.5));
                 });
         }
@@ -670,6 +673,12 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let mut open = true;
     let screen = ctx.screen_rect();
 
+    // Patch 37.63.33: modal size = screen - 40px mỗi bên (để X title bar không bị cắt
+    // tràn right khi fixed_size = screen.size()). Anchor CENTER_CENTER cho cân đối.
+    let modal_size = egui::vec2(
+        (screen.width() - 40.0_f32).max(600.0_f32),
+        (screen.height() - 40.0_f32).max(400.0_f32),
+    );
     egui::Window::new(
             RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
                 .color(light_text).strong()
@@ -678,8 +687,8 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .title_bar(true)
-        .anchor(egui::Align2::LEFT_TOP, egui::vec2(0.0_f32, 0.0_f32))
-        .fixed_size(screen.size())             // FULL screen
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        .fixed_size(modal_size)
         .frame(window_frame)
         .show(ctx, |ui| {
             // Light visuals scope = bên trong modal này.

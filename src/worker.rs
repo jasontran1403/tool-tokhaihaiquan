@@ -212,7 +212,7 @@ fn run_loop(
     if let Some(ref api) = api {
         ws_client::spawn_ws_listener(api.base_url().to_string(), ws_tx);
         let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-            message: format!("📡 WS listener spawned → {}/api/ecus/ws", api.base_url()) });
+            message: "📡 Đã kết nối".to_string() });
     }
 
     let ws_hub = WsHub::default();

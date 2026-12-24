@@ -477,8 +477,7 @@ impl ToKhaiApp {
             // chạy sync lại vì sync chạy trước (ở new ctor) có thể fail do token chưa đẩy
             // vào ApiClient đúng lúc, hoặc endpoint chưa sẵn sàng. Lặp lần nữa an toàn.
             if app.auth.is_some() {
-                app.push_log(LogLevel::Info,
-                    "🔄 Khởi động lại sync từ backend (sau validate token)");
+                // Patch 37.63.33: silent sync (bỏ log noise, chỉ log khi có thay đổi)
                 app.sync_user_state_once();
                 app.sync_worker_state_once();
             }
@@ -574,7 +573,7 @@ impl ToKhaiApp {
             .unwrap_or(UiRole::User);
         if new_role != self.ui_role {
             self.ui_role = new_role;
-            self.push_log(LogLevel::Info, format!("🎭 UI chuyển sang role: {}", new_role.label_vi()));
+            tracing::info!("UI role: {}", new_role.label_vi());
         }
     }
 
@@ -625,11 +624,13 @@ impl ToKhaiApp {
     pub fn active_jobs_is_empty(&self) -> bool { self.active_jobs.is_empty() }
 
     /// Patch 37.63: Filter + Search bar (shared giữa USER & WORKER)
+    /// Patch 37.63.33: input có fixed height 30px khớp với các nút bên cạnh.
     pub fn ui_filter_search(&mut self, ui: &mut egui::Ui) {
-        ui.add(
+        ui.add_sized(
+            [220.0_f32, 30.0_f32],
             egui::TextEdit::singleline(&mut self.search_query)
-                .desired_width(180.0)
-                .hint_text("🔍 Tìm invoice / folder..."),
+                .hint_text("🔍 Tìm invoice / folder...")
+                .vertical_align(egui::Align::Center),
         );
         ui.separator();
         let active_count = self.filter_flow.is_some() as usize
@@ -950,6 +951,43 @@ impl ToKhaiApp {
     ///     (có số tờ khai), hoặc `error` nếu lỗi.
     ///   - Tool khởi động lại → `db.mark_orphans_as_ready()` reset mọi `ecus_processing`
     ///     chưa complete thành `ready` → user bấm lại để tạo từ đầu.
+    /// Patch 37.63.33: WORKER Reset các invoice đã chọn (thay Reset ALL).
+    /// Backend xóa DB + file + broadcast WS invoice_deleted → USER tool tự clear local.
+    pub fn action_worker_reset_selected(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let invoice_nos: Vec<String> = self.filtered_rows().iter()
+            .filter(|r| self.selected_worker_force.contains(&r.id))
+            .map(|r| r.invoice_no.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter().collect();
+        if invoice_nos.is_empty() {
+            self.flash("Chưa chọn invoice nào", Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a, Err(_) => return,
+        };
+        api.set_token(Some(auth.token));
+        match api.worker_delete_selected(&invoice_nos) {
+            Ok(n) => {
+                // Local SQLite xóa luôn (WS invoice_deleted cũng xóa nhưng self call cho nhanh)
+                let _ = self.db.delete_by_invoice_nos(&invoice_nos);
+                // Xóa temp folder cho mỗi invoice
+                for no in &invoice_nos {
+                    let p = std::env::temp_dir().join("tokhai_tool").join("ecus_dl").join(no);
+                    if p.exists() { let _ = std::fs::remove_dir_all(&p); }
+                }
+                self.push_log(LogLevel::Success, format!("Đã xóa {} invoice", n));
+                self.flash(format!("Đã xóa {} invoice", n), Color32::from_rgb(90, 180, 110));
+                self.selected_worker_force.clear();
+                self.reload_rows();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Xóa lỗi: {}", e));
+            }
+        }
+    }
+
     /// Patch 37.63.27: WORKER bấm "Reset ALL" (dev-only) → xóa toàn bộ:
     ///  - Backend: invoice + batch + notification + storage folder
     ///  - Local WORKER SQLite: tất cả invoice
@@ -1114,9 +1152,7 @@ impl ToKhaiApp {
         // 2) Fetch invoices → lưu vào server_invoices (USER UI render từ đây).
         match api.get_my_invoices() {
             Ok(list) => {
-                self.push_log(LogLevel::Info, format!(
-                    "🔄 Đồng bộ: {} hồ sơ từ server", list.len()
-                ));
+                tracing::debug!("USER sync: {} hồ sơ", list.len());
                 // Patch 37.63.21: UPSERT LOCAL SQLite theo server rows.
                 // Trước đây bug: local DB giữ status cũ (queued/ai_processing) khi tool
                 // mở lại → mark_orphans_as_ready reset về uploaded → auto-upload lại →
@@ -1182,10 +1218,14 @@ impl ToKhaiApp {
                     }
                 }
                 if inserted > 0 || updated > 0 {
-                    self.push_log(LogLevel::Success, format!(
-                        "🔄 WORKER sync từ backend: +{} mới, {} cập nhật (tổng {} invoice trên server)",
-                        inserted, updated, list.len()
-                    ));
+                    // Patch 37.63.33: chỉ log khi có invoice MỚI (updated là noise)
+                    if inserted > 0 {
+                        self.push_log(LogLevel::Success, format!(
+                            "🆕 Đồng bộ {} invoice mới từ server", inserted
+                        ));
+                    } else {
+                        tracing::debug!("worker sync: {} invoice cập nhật", updated);
+                    }
                     self.reload_rows();
                     // Patch 37.63.23: ngay sau sync, nếu có invoice chưa có file local
                     // (folder_path = "backend://...") → tự động prefetch file (chỉ
@@ -1227,6 +1267,16 @@ impl ToKhaiApp {
     /// Patch 37.63.2: USER role — convert server_invoices → InvoiceRow để render chung.
     pub fn user_rows_from_server(&self) -> Vec<InvoiceRow> {
         self.server_invoices.iter().map(|s| {
+            // Patch 37.63.32: data cũ (Phase 30 trước Phase 31 apply backend) lưu
+            // so_to_khai vào error_message với prefix "so_to_khai=". Parse ra để
+            // hiển thị đúng badge thay vì hiện trong cột Chi tiết/Lỗi.
+            let (so_tk_from_field, err_cleaned) = match (&s.so_to_khai, &s.error_message) {
+                (Some(stt), _) if !stt.is_empty() =>
+                    (Some(stt.clone()), s.error_message.clone()),
+                (_, Some(em)) if em.starts_with("so_to_khai=") =>
+                    (Some(em.trim_start_matches("so_to_khai=").to_string()), None),
+                _ => (s.so_to_khai.clone(), s.error_message.clone()),
+            };
             InvoiceRow {
                 id: s.id,
                 flow: FlowType::from_str(&s.flow),
@@ -1238,12 +1288,12 @@ impl ToKhaiApp {
                 // Patch 37.63.7: forward progress từ WS update vào InvoiceRow để UI render
                 current_step: s.current_step.clone(),
                 progress_pct: s.progress_pct,
-                error_message: s.error_message.clone(),
+                error_message: err_cleaned,
                 done_at: s.processed_at.clone(),
                 pdf_path: String::new(),
                 has_ai_data: s.has_ai_data,
                 cross_warning: None,
-                so_to_khai: s.so_to_khai.clone(),  // Patch 37.63.31
+                so_to_khai: so_tk_from_field,  // Patch 37.63.32
             }
         }).collect()
     }
@@ -3946,7 +3996,8 @@ impl ToKhaiApp {
             ui.label(RichText::new("Log").strong());
             ui.separator();
             ui.add_sized([220.0_f32, 26.0_f32],
-                egui::TextEdit::singleline(&mut self.log_filter).hint_text("Lọc..."));
+                egui::TextEdit::singleline(&mut self.log_filter).hint_text("Lọc...")
+                    .vertical_align(egui::Align::Center));
             ui.checkbox(&mut self.log_concise, "Gọn");
             if ui.add(egui::Button::new(RichText::new("📋 Copy tất cả").size(12.5))
                     .min_size(btn_size).rounding(4.0_f32)).clicked()

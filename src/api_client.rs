@@ -609,6 +609,20 @@ impl ApiClient {
         api.data.ok_or_else(|| anyhow!("empty data"))
     }
 
+    /// Patch 37.63.33: WORKER xóa các invoice đã chọn (cross-user). Trả về count đã xóa.
+    pub fn worker_delete_selected(&self, invoice_nos: &[String]) -> Result<i64> {
+        let url = format!("{}/api/worker/invoices/delete-selected", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let n = api.data.and_then(|d| d.get("deleted").and_then(|v| v.as_i64())).unwrap_or(0);
+        Ok(n)
+    }
+
     /// Patch 37.63.27: WORKER reset toàn bộ data backend (dev-only).
     /// Trả về (invoices, batches, notifications) count đã xóa.
     pub fn worker_reset_all(&self) -> Result<(i64, i64, i64)> {

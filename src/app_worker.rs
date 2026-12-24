@@ -115,20 +115,26 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         ui.label(RichText::new("⚙ WORKER Dashboard")
             .size(13.5).strong().color(Color32::from_rgb(140, 100, 220)));
         ui.separator();
-        // Patch 37.63.27: nút DEV Reset ALL — xóa toàn bộ invoice + files cả backend + local
-        if ui.add(egui::Button::new(RichText::new("☢ DEV: Reset ALL").size(11.0)
-                .color(Color32::WHITE))
-                .fill(Color32::from_rgb(140, 40, 40))
+        // Patch 37.63.33: nút Reset selection-based. Disabled nếu không chọn invoice.
+        let n_sel_reset = app.selected_worker_force.len();
+        let reset_enabled = n_sel_reset > 0;
+        ui.add_enabled_ui(reset_enabled, |ui| {
+            let btn = egui::Button::new(RichText::new(format!("Reset ({})", n_sel_reset))
+                    .size(11.5).color(Color32::WHITE).strong())
+                .fill(if reset_enabled { Color32::from_rgb(200, 90, 90) }
+                      else { Color32::from_rgb(120, 60, 60) })
                 .min_size(egui::vec2(0.0_f32, BTN_H_W - 4.0_f32))
-                .rounding(4.0_f32))
-            .on_hover_text(
-                "⚠ XÓA TẤT CẢ invoice + files trên server + local. Không khôi phục được!\n\
-                 Dùng để reset test data."
-            )
-            .clicked()
-        {
-            app.action_worker_reset_all();
-        }
+                .rounding(4.0_f32);
+            let r = ui.add(btn);
+            if !reset_enabled {
+                r.clone().on_disabled_hover_text(
+                    "Chọn invoice để reset (xóa cả backend + local + USER)");
+            } else if r.on_hover_text(
+                "Xóa các invoice đã chọn: backend DB + file storage + local WORKER + USER tool tự xóa qua WS"
+            ).clicked() {
+                app.action_worker_reset_selected();
+            }
+        });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
@@ -260,34 +266,9 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state {
                         WorkerScheduler::Idle => {
-                            // Patch 37.63.1: 3 nút cạnh nhau khi Idle — Start auto + Force + Xóa local
+                            // Patch 37.63.33: bỏ nút "Xóa local" (duplicate với Reset mới).
                             let n_sel = app.selected_worker_force.len();
                             let has_sel = n_sel > 0;
-
-                            // Patch 37.63.10: Xóa local (clean up invoice kẹt, không đụng backend)
-                            ui.add_enabled_ui(has_sel, |ui| {
-                                let btn = egui::Button::new(RichText::new(
-                                        format!("🗑 Xóa local ({})", n_sel)
-                                    ).size(14.0).color(Color32::WHITE).strong())
-                                    .fill(if has_sel {
-                                        Color32::from_rgb(200, 100, 140)
-                                    } else {
-                                        Color32::from_rgb(90, 90, 100)
-                                    })
-                                    .rounding(6.0);
-                                let r = ui.add(btn);
-                                if !has_sel {
-                                    r.clone().on_disabled_hover_text(
-                                        "Tick chọn invoice để xóa khỏi local");
-                                } else if r.on_hover_text(
-                                    "Xóa invoice đã chọn KHỎI LOCAL SQLITE.\n\
-                                     Không đụng backend. Dùng để clean up entry kẹt."
-                                ).clicked()
-                                {
-                                    app.action_worker_delete_local();
-                                }
-                            });
-                            ui.add_space(4.0);
 
                             // Patch 37.63.20 → 37.63.26: nút "▶ Tạo tờ khai" cho invoice READY
                             // (AI đã trích xuất xong) + ERROR (retry sau fail). Số đếm =
@@ -407,7 +388,7 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         .column(Column::exact(44.0_f32))                      // Checkbox
         .column(Column::exact(110.0_f32))                     // Dạng
         .column(Column::exact(150.0_f32))                     // Số Invoice
-        .column(Column::initial(320.0_f32).at_least(200.0_f32)) // Folder
+        .column(Column::initial(460.0_f32).at_least(280.0_f32)) // Folder (Patch 37.63.33: wider)
         .column(Column::exact(220.0_f32))                     // Trạng thái
         .column(Column::remainder().at_least(160.0_f32))      // Chi tiết fill
         .header(32.0, |mut header| {
