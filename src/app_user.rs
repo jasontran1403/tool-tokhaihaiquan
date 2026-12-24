@@ -397,7 +397,8 @@ fn render_user_status_bar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
 /// Table KHÔNG CÓ 2 cột checkbox, KHÔNG CÓ nút xử lý.
 /// Thêm cột cuối "Đối chiếu" — mỗi row có nút 🔍.
 fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
-    let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 10.0;
+    // Patch 37.63.34: tăng row height +4px để badge folder/tờ khai không bị cắt bottom.
+    let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 14.0;
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
 
@@ -484,14 +485,19 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         // Patch 37.63.19: nếu AI đã trích xuất xong (has_ai_data=true) →
                         // render folder dưới dạng BADGE clickable (xanh lá) → click mở
                         // dialog xem JSON. Nếu chưa → label text thường.
+                        // Patch 37.63.34: badge folder compact với min_height vừa row.
                         if row.has_ai_data {
                             let btn = egui::Button::new(
                                 RichText::new(format!("📋 {}", &row.folder_name))
-                                    .color(if is_dark { Color32::from_rgb(140, 220, 150) }
-                                           else { Color32::from_rgb(40, 110, 50) })
-                                    .size(12.5).strong())
-                                .fill(if is_dark { Color32::from_rgb(28, 55, 32) }
-                                      else { Color32::from_rgb(220, 240, 220) })
+                                    .color(if is_dark { Color32::from_rgb(134, 239, 172) }
+                                           else { Color32::from_rgb(21, 128, 61) })
+                                    .size(11.5).strong())
+                                .fill(if is_dark { Color32::from_rgb(20, 58, 36) }
+                                      else { Color32::from_rgb(220, 252, 231) })
+                                .stroke(egui::Stroke::new(1.0_f32,
+                                    if is_dark { Color32::from_rgb(34, 102, 60) }
+                                    else { Color32::from_rgb(134, 239, 172) }))
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
                                 .rounding(4.0_f32);
                             let r = ui.add(btn).on_hover_text(
                                 format!("Click để xem JSON đã trích xuất\n{}", &row.pdf_path));
@@ -499,7 +505,9 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                                 app.open_ai_data_dialog(&row.invoice_no, &row.folder_name);
                             }
                         } else {
-                            ui.label(&row.folder_name).on_hover_text(&row.pdf_path);
+                            ui.add(egui::Label::new(
+                                RichText::new(&row.folder_name).size(12.5))
+                            ).on_hover_text(&row.pdf_path);
                         }
                     });
                     tr.col(|ui| { render_status_cell(ui, row, is_dark); });
@@ -572,49 +580,79 @@ fn render_status_cell(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool) {
         ui.label(RichText::new(msg).color(Color32::from_rgb(220, 120, 40)).small());
         return;
     }
-    // Done: nếu có stt → badge tờ khai. Không có stt → chỉ "AI đã trích xuất"
-    // (status "done" trên backend = AI xong; ECUS result được WORKER lưu local,
-    //  chưa sync về backend — xem phase sau).
+    // Patch 37.63.34: Done — badge emerald, text color on badge với contrast tốt
     if row.status == InvoiceStatus::Done {
-        if let Some(stt) = &row.so_to_khai {
-            egui::Frame::none()
-                .fill(Color32::from_rgb(90, 180, 110))
-                .rounding(4.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(format!("📋 Tờ khai #{}", stt))
-                        .color(Color32::WHITE).strong().size(12.5));
-                });
+        let (bg, fg, border) = (
+            Color32::from_rgb(16, 94, 60),       // emerald-800
+            Color32::from_rgb(220, 252, 231),    // emerald-100
+            Color32::from_rgb(34, 139, 94),      // emerald-600
+        );
+        let label = if let Some(stt) = &row.so_to_khai {
+            format!("📋 Tờ khai #{}", stt)
         } else {
-            // Patch 37.63.32: status=done nghĩa là WORKER đã tạo tờ khai + mark done.
-            // Nếu không có so_to_khai (tool không đọc được STT) → vẫn hiện "Đã tạo tờ khai"
-            // nhưng xanh nhạt hơn để phân biệt với có STT. KHÔNG hiện "AI đã trích xuất"
-            // (sai nghĩa — status=done không còn là ready/ai-done nữa).
-            egui::Frame::none()
-                .fill(Color32::from_rgb(90, 180, 110))
-                .rounding(4.0)
-                .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-                .show(ui, |ui| {
-                    ui.label(RichText::new("✅ Đã tạo tờ khai")
-                        .color(Color32::WHITE).strong().size(12.5));
-                });
-        }
-        return;
-    }
-    // Error
-    if row.status == InvoiceStatus::Error {
+            "✅ Đã tạo tờ khai".to_string()
+        };
         egui::Frame::none()
-            .fill(Color32::from_rgb(220, 90, 90))
-            .rounding(4.0)
-            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .rounding(4.0_f32)
+            .inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
             .show(ui, |ui| {
-                ui.label(RichText::new("❌ LỖI").color(Color32::WHITE).strong().size(12.5));
+                ui.label(RichText::new(label).color(fg).strong().size(11.5));
             });
         return;
     }
-    // Khác: label gốc
-    let fg = row.status.label_color(is_dark);
-    ui.label(RichText::new(row.status.label_vi()).color(fg).strong());
+    // Patch 37.63.34: Error — red với style thống nhất
+    if row.status == InvoiceStatus::Error {
+        egui::Frame::none()
+            .fill(Color32::from_rgb(127, 29, 29))         // red-900
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(220, 38, 38)))
+            .rounding(4.0_f32)
+            .inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+            .show(ui, |ui| {
+                ui.label(RichText::new("❌ Lỗi tạo tờ khai")
+                    .color(Color32::from_rgb(254, 226, 226)).strong().size(11.5));
+            });
+        return;
+    }
+    // Patch 37.63.34: các status khác cũng wrap trong badge mảnh thống nhất.
+    let (bg, fg, border) = match row.status {
+        InvoiceStatus::Uploaded => (
+            Color32::from_rgb(55, 65, 81),   // slate
+            Color32::from_rgb(209, 213, 219),
+            Color32::from_rgb(75, 85, 99),
+        ),
+        InvoiceStatus::Queued | InvoiceStatus::AiProcessing => (
+            Color32::from_rgb(120, 53, 15),  // amber-900
+            Color32::from_rgb(254, 215, 170),
+            Color32::from_rgb(217, 119, 6),
+        ),
+        InvoiceStatus::Ready => (
+            Color32::from_rgb(22, 78, 99),   // cyan-900
+            Color32::from_rgb(207, 250, 254),
+            Color32::from_rgb(8, 145, 178),
+        ),
+        InvoiceStatus::EcusProcessing => (
+            Color32::from_rgb(30, 58, 138),  // blue-900
+            Color32::from_rgb(219, 234, 254),
+            Color32::from_rgb(59, 130, 246),
+        ),
+        _ => (
+            Color32::from_rgb(55, 65, 81),
+            Color32::from_rgb(209, 213, 219),
+            Color32::from_rgb(75, 85, 99),
+        ),
+    };
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(4.0_f32)
+        .inner_margin(egui::Margin::symmetric(10.0_f32, 4.0_f32))
+        .show(ui, |ui| {
+            ui.label(RichText::new(row.status.label_vi())
+                .color(fg).strong().size(11.5));
+        });
+    let _ = is_dark;
 }
 
 fn render_detail_cell(ui: &mut egui::Ui, row: &InvoiceRow) {

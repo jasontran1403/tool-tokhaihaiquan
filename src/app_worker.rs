@@ -58,12 +58,13 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
             render_worker_toolbar(app, ui);
         });
 
-    // Scheduler card compact hơn + sát table hơn
+    // Patch 37.63.34: panel height vừa card (~74px) + symmetric 8px top/bottom.
+    // Trước đây 96 làm card nằm top, dư space bottom.
     egui::TopBottomPanel::top("worker_control")
         .frame(egui::Frame::default()
-            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 4.0_f32))
+            .inner_margin(egui::Margin::symmetric(SIDE_PAD_W, 8.0_f32))
             .fill(ctx.style().visuals.panel_fill))
-        .exact_height(96.0_f32)
+        .exact_height(78.0_f32)
         .show(ctx, |ui| {
             apply_uniform_style_w(ui);
             render_scheduler_card(app, ui);
@@ -357,7 +358,8 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
 /// Patch 37.63.1: thêm cột CHECKBOX ở đầu khi scheduler_state == Idle — để WORKER tick
 /// chọn invoice bấm Force. Khi scheduler Running/Sleeping → cột checkbox disabled (xám).
 fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
-    let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 10.0;
+    // Patch 37.63.34: tăng row height +4px để badge không bị cắt bottom.
+    let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 14.0;
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
     let scheduler_idle = app.scheduler_state == WorkerScheduler::Idle;
@@ -440,17 +442,23 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                             .color(color).size(12.0).strong());
                     });
                     tr.col(|ui| {
+                        // Patch 37.63.34: compact badge — nhỏ gọn vừa row height.
                         if row.has_ai_data {
-                            if ui.add(egui::Button::new(RichText::new(format!("👁 #{}", row.invoice_no))
-                                    .color(Color32::from_rgb(70, 160, 230)).strong())
-                                    .fill(Color32::from_rgba_unmultiplied(70, 130, 180, 60))
-                                    .rounding(6.0))
-                                .clicked()
-                            {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("👁 #{}", row.invoice_no))
+                                    .color(Color32::from_rgb(140, 200, 240))
+                                    .size(11.5).strong())
+                                .fill(Color32::from_rgb(28, 58, 86))
+                                .stroke(egui::Stroke::new(1.0_f32,
+                                    Color32::from_rgb(50, 110, 160)))
+                                .min_size(egui::vec2(0.0_f32, 22.0_f32))
+                                .rounding(4.0_f32);
+                            if ui.add(btn).clicked() {
                                 app.open_view_data(row.id, &row.invoice_no);
                             }
                         } else {
-                            ui.monospace(&row.invoice_no);
+                            ui.add(egui::Label::new(
+                                RichText::new(&row.invoice_no).monospace().size(12.0)));
                         }
                     });
                     tr.col(|ui| { ui.label(&row.folder_name).on_hover_text(&row.pdf_path); });
