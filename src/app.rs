@@ -496,7 +496,7 @@ impl ToKhaiApp {
         &self.rows_all
     }
 
-    fn filtered_rows(&self) -> Vec<&InvoiceRow> {
+    pub fn filtered_rows(&self) -> Vec<&InvoiceRow> {
         let q = self.search_query.trim().to_lowercase();
         self.current_rows()
             .iter()
@@ -913,6 +913,66 @@ impl ToKhaiApp {
     /// Chỉ hoạt động khi scheduler_state = Idle. Khi đang chạy (Running/Sleeping) → refuse.
     /// Force = xử lý ngay các invoice đã tick, không chờ mốc 30 phút.
     /// Reuse WorkerCmd::Process giống Admin flow: force=true + skip_ecus=false + start=Full.
+    /// Patch 37.63.20: WORKER bấm "▶ Tạo tờ khai" cho invoice ở trạng thái Ready
+    /// (AI đã trích xuất xong). Tool local chạy ECUS5 automation Windows.
+    ///
+    /// **Yêu cầu** (tạm thời, sẽ hoàn thiện ở phase sau):
+    ///   - File gốc của invoice phải có TRÊN MÁY WORKER (folder_path trong local SQLite
+    ///     phải trỏ tới nơi thật). Nếu folder_path = "backend://<inv_no>" placeholder →
+    ///     tool báo lỗi và yêu cầu phase 21 (download file từ backend) implement.
+    ///   - ECUS5 app đang chạy (visible, không minimize).
+    ///
+    /// Crash resume:
+    ///   - Status DB chuyển `ready → ecus_processing` khi bắt đầu, `done` khi tạo xong
+    ///     (có số tờ khai), hoặc `error` nếu lỗi.
+    ///   - Tool khởi động lại → `db.mark_orphans_as_ready()` reset mọi `ecus_processing`
+    ///     chưa complete thành `ready` → user bấm lại để tạo từ đầu.
+    pub fn action_worker_start_ecus(&mut self) {
+        if self.scheduler_state != WorkerScheduler::Idle {
+            self.flash("Dừng scheduler trước khi tạo tờ khai thủ công",
+                       Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        let ids: Vec<i64> = self.filtered_rows().iter()
+            .filter(|r| r.status == InvoiceStatus::Ready
+                && self.selected_worker_force.contains(&r.id))
+            .map(|r| r.id).collect();
+        if ids.is_empty() {
+            self.flash("Không có invoice Ready nào được chọn",
+                       Color32::from_rgb(220, 160, 70));
+            return;
+        }
+        // Pre-flight: kiểm tra folder_path. Nếu là placeholder backend:// → báo lỗi.
+        let mut missing: Vec<String> = Vec::new();
+        for id in &ids {
+            if let Ok(Some(inv)) = self.db.get_invoice(*id) {
+                if inv.folder_path.starts_with("backend://") {
+                    missing.push(inv.invoice_no);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.push_log(LogLevel::Error, format!(
+                "❌ {} invoice có file ở backend chưa download về máy: {}",
+                missing.len(), missing.join(", ")
+            ));
+            self.push_log(LogLevel::Warn,
+                "⚠ Phase sau sẽ thêm cơ chế WORKER download file từ backend. \
+                 Hiện tại chỉ chạy được nếu file có sẵn trên máy WORKER.");
+            self.flash(format!("Thiếu file local cho {} invoice — xem log", missing.len()),
+                       Color32::from_rgb(220, 90, 90));
+            return;
+        }
+        // File có đủ local → chạy ECUS pipeline: skip_ecus=false (full), force=false
+        self.push_log(LogLevel::Info, format!(
+            "▶ Bắt đầu tạo tờ khai cho {} invoice (chạy ECUS5 automation)", ids.len()
+        ));
+        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
+            ids, false, false, EcusStartStep::Full,
+        ));
+        self.selected_worker_force.clear();
+    }
+
     pub fn action_worker_force_process(&mut self) {
         if self.scheduler_state != WorkerScheduler::Idle {
             self.flash(
@@ -3743,12 +3803,18 @@ impl ToKhaiApp {
     }
 
     pub fn ui_log(&mut self, ui: &mut egui::Ui) {
+        // Patch 37.63.20: dùng Button có min_size đồng height với text_edit_singleline
+        // (~26px) thay vì small_button bị hẹp, gây mất cân đối với input.
+        let btn_size = egui::vec2(0.0_f32, 26.0_f32);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Log").strong());
             ui.separator();
-            ui.text_edit_singleline(&mut self.log_filter);
+            ui.add_sized([220.0_f32, 26.0_f32],
+                egui::TextEdit::singleline(&mut self.log_filter).hint_text("Lọc..."));
             ui.checkbox(&mut self.log_concise, "Gọn");
-            if ui.small_button("📋 Copy tất cả").clicked() {
+            if ui.add(egui::Button::new(RichText::new("📋 Copy tất cả").size(12.5))
+                    .min_size(btn_size).rounding(4.0_f32)).clicked()
+            {
                 let filter = self.log_filter.to_lowercase();
                 let concise = self.log_concise;
                 let mut all = String::new();
@@ -3759,7 +3825,11 @@ impl ToKhaiApp {
                 }
                 ui.ctx().output_mut(|o| o.copied_text = all);
             }
-            if ui.small_button("Xoá log").clicked() { self.log_lines.clear(); }
+            if ui.add(egui::Button::new(RichText::new("Xoá log").size(12.5))
+                    .min_size(btn_size).rounding(4.0_f32)).clicked()
+            {
+                self.log_lines.clear();
+            }
         });
         ui.separator();
 

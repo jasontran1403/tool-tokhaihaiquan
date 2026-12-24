@@ -274,6 +274,37 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                             });
                             ui.add_space(4.0);
 
+                            // Patch 37.63.20: nút "▶ Tạo tờ khai" cho các invoice READY (AI đã
+                            // trích xuất xong, chờ ECUS automation). Số đếm = invoice ready
+                            // trong selection, không phải tổng selection.
+                            let n_ready: usize = app.filtered_rows().iter()
+                                .filter(|r| r.status == InvoiceStatus::Ready
+                                    && app.selected_worker_force.contains(&r.id))
+                                .count();
+                            ui.add_enabled_ui(n_ready > 0, |ui| {
+                                let btn = egui::Button::new(RichText::new(
+                                        format!("▶ Tạo tờ khai ({})", n_ready)
+                                    ).size(15.0).color(Color32::WHITE).strong())
+                                    .fill(if n_ready > 0 {
+                                        Color32::from_rgb(40, 140, 220)
+                                    } else {
+                                        Color32::from_rgb(90, 90, 100)
+                                    })
+                                    .rounding(6.0);
+                                let r = ui.add(btn);
+                                if n_ready == 0 {
+                                    r.clone().on_disabled_hover_text(
+                                        "Chọn invoice ở trạng thái 'Chờ tạo tờ khai' trước");
+                                } else if r.on_hover_text(
+                                    "Chạy ECUS automation local để tạo tờ khai\n\
+                                     (cần ECUS5 đang mở trên máy)"
+                                ).clicked()
+                                {
+                                    app.action_worker_start_ecus();
+                                }
+                            });
+                            ui.add_space(4.0);
+
                             ui.add_enabled_ui(has_sel, |ui| {
                                 let btn = egui::Button::new(RichText::new(
                                         format!("⚡ Force xử lý ({})", n_sel)
