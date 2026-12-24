@@ -393,14 +393,22 @@ impl ToKhaiApp {
         app.sync_user_state_once();
         // Patch 37.63.13: nếu role WORKER → sync từ backend luôn
         app.sync_worker_state_once();
-        // Patch 37.63.14: nếu role USER + local có invoice Uploaded (chưa upload server)
-        // → kick auto-upload lần nữa (có thể lần trước tool crash hoặc mất mạng).
-        if matches!(app.ui_role, UiRole::User)
-            && app.rows_all.iter().any(|r| r.status == InvoiceStatus::Uploaded)
-        {
-            app.pending_user_auto_upload = Some(std::time::Instant::now());
-            app.push_log(LogLevel::Info,
-                "🔁 Phát hiện invoice chưa đồng bộ server — sẽ tự upload lại");
+        // Patch 37.63.14 → 37.63.21: nếu role USER + local có invoice Uploaded CHƯA CÓ
+        // trên server → kick auto-upload. Phải loại các invoice đã có trên server (ngay
+        // cả khi local còn status=Uploaded cũ) để tránh re-upload sai → backend overwrite
+        // entity + xóa aiDataJson.
+        if matches!(app.ui_role, UiRole::User) {
+            let server_nos: std::collections::HashSet<String> = app.server_invoices.iter()
+                .map(|s| s.invoice_no.clone()).collect();
+            let unsynced = app.rows_all.iter()
+                .filter(|r| r.status == InvoiceStatus::Uploaded)
+                .filter(|r| !server_nos.contains(&r.invoice_no))
+                .count();
+            if unsynced > 0 {
+                app.pending_user_auto_upload = Some(std::time::Instant::now());
+                app.push_log(LogLevel::Info, format!(
+                    "🔁 Phát hiện {} invoice chưa đồng bộ server — sẽ tự upload lại", unsynced));
+            }
         }
 
         // Validate saved auth
@@ -467,7 +475,11 @@ impl ToKhaiApp {
 
         app.reload_rows();
 
-        if recovered > 0 {
+        // Patch 37.63.21: chỉ hiện log RECOVERY cho WORKER/ADMIN role.
+        // USER role không chạy pipeline local, "recovery" là ảo — local DB chỉ là cache.
+        // sync_user_state_once đã upsert_from_backend để local = server. Hiện log sẽ
+        // misleading USER (nghĩ có lỗi mà thực ra không).
+        if recovered > 0 && !matches!(app.ui_role, UiRole::User) {
             app.push_log(LogLevel::Warn, format!(
                 "🔧 RECOVERY: {} invoice bị kẹt từ phiên trước → đã reset", recovered
             ));
@@ -1048,7 +1060,19 @@ impl ToKhaiApp {
                 self.push_log(LogLevel::Info, format!(
                     "🔄 Đồng bộ: {} hồ sơ từ server", list.len()
                 ));
+                // Patch 37.63.21: UPSERT LOCAL SQLite theo server rows.
+                // Trước đây bug: local DB giữ status cũ (queued/ai_processing) khi tool
+                // mở lại → mark_orphans_as_ready reset về uploaded → auto-upload lại →
+                // backend overwrite entity + xóa aiDataJson. Giờ local = mirror server.
+                for s in &list {
+                    let carrier = s.carrier.as_deref().unwrap_or("N/A");
+                    let _ = self.db.upsert_from_backend(
+                        &s.invoice_no, &s.flow, &s.folder_name,
+                        carrier, &s.status, s.has_ai_data,
+                    );
+                }
                 self.server_invoices = list;
+                self.reload_rows();
             }
             Err(e) => {
                 self.push_log(LogLevel::Warn, format!(
@@ -1557,13 +1581,21 @@ impl ToKhaiApp {
         let Some(started) = self.pending_user_auto_upload else { return; };
         if started.elapsed().as_millis() < 500 { return; }
         self.pending_user_auto_upload = None;
+        // Patch 37.63.21: CHỈ upload invoice CHƯA CÓ TRÊN SERVER (invoice_no không nằm
+        // trong server_invoices). Tránh re-upload cái đã xử lý xong → backend overwrite
+        // entity + xóa aiDataJson.
+        let server_nos: std::collections::HashSet<String> = self.server_invoices.iter()
+            .map(|s| s.invoice_no.clone()).collect();
         let ids: Vec<i64> = self.rows_all.iter()
             .filter(|r| r.status == InvoiceStatus::Uploaded)
+            .filter(|r| !server_nos.contains(&r.invoice_no))
             .map(|r| r.id).collect();
         if ids.is_empty() { return; }
-        // Patch 37.63.18: dùng WorkerCmd::UploadOnly — chỉ upload file lên backend
-        // với autostart=false → backend KHÔNG tự chạy AI. Status giữ "uploaded".
-        // WORKER sẽ trigger AI sau (Force / Scheduler tick).
+        self.push_log(LogLevel::Info, format!(
+            "☁ Chuẩn bị upload {} invoice mới lên server (bỏ qua {} đã có)",
+            ids.len(),
+            self.rows_all.iter().filter(|r| r.status == InvoiceStatus::Uploaded).count() - ids.len()
+        ));
         let _ = self.worker.cmd_tx.send(WorkerCmd::UploadOnly(ids));
     }
 
