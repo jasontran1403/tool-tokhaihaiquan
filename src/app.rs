@@ -1499,6 +1499,17 @@ impl ToKhaiApp {
                     if !matches!(new_state, WorkerScheduler::Idle) {
                         self.selected_worker_force.clear();
                     }
+                    // Patch 37.63.38: khi scheduler vào Running (bắt đầu scan mới)
+                    // → tự đóng result modal JOB cũ (nếu còn mở) để nhường chỗ.
+                    if matches!(new_state, WorkerScheduler::Running) {
+                        if let Some(s) = self.current_session.as_ref() {
+                            if s.finished_at.is_some() {
+                                self.current_session = None;
+                                self.push_log(LogLevel::Info,
+                                    "ℹ Tự đóng modal kết quả JOB cũ — bắt đầu scan mới");
+                            }
+                        }
+                    }
                     self.push_log(LogLevel::Info, format!(
                         "🕒 Scheduler → {}", new_state.label_vi()
                     ));
@@ -2896,87 +2907,97 @@ impl ToKhaiApp {
             (xk, nk)
         };
 
-        // Patch 37.63.36: khi all_done — precompute summary (count + STT list)
-        // để render body kết quả rõ ràng thay vì giữ nguyên progress phase labels.
-        let (done_count, err_count, warn_count, stt_lines): (usize, usize, usize, Vec<(String, String, Color32)>) = {
+        // Patch 37.63.36 → 37.63.38: khi all_done precompute SUMMARY STATS (count + durations).
+        // KHÔNG còn render list từng hồ sơ.
+        let (done_count, err_count, warn_count, total_sec, avg_sec, median_sec): (usize, usize, usize, u64, u64, u64) = {
             let mut done = 0usize;
             let mut err = 0usize;
             let mut warn = 0usize;
-            let mut lines: Vec<(String, String, Color32)> = Vec::new();
             for id in &session_ids {
                 if let Some(r) = self.rows_all.iter().find(|r| r.id == *id) {
                     match r.status {
-                        InvoiceStatus::Done => {
-                            done += 1;
-                            let label = match &r.so_to_khai {
-                                Some(stt) => format!("📋 Tờ khai #{}", stt),
-                                None => "✅ Đã tạo".to_string(),
-                            };
-                            lines.push((r.invoice_no.clone(), label, Color32::from_rgb(90, 180, 110)));
-                        }
-                        InvoiceStatus::Error => {
-                            err += 1;
-                            let msg = r.error_message.clone()
-                                .unwrap_or_else(|| "Lỗi không rõ".to_string());
-                            lines.push((r.invoice_no.clone(), format!("❌ {}", msg),
-                                Color32::from_rgb(230, 100, 100)));
-                        }
-                        InvoiceStatus::Warning => {
-                            warn += 1;
-                            lines.push((r.invoice_no.clone(),
-                                "⚠ Cảnh báo cross-check".to_string(),
-                                Color32::from_rgb(230, 170, 60)));
-                        }
-                        _ => {
-                            lines.push((r.invoice_no.clone(),
-                                format!("… {}", r.status.label_vi()),
-                                Color32::GRAY));
-                        }
+                        InvoiceStatus::Done => done += 1,
+                        InvoiceStatus::Error => err += 1,
+                        InvoiceStatus::Warning => warn += 1,
+                        _ => {}
                     }
                 }
             }
-            (done, err, warn, lines)
+            // Duration tổng từ started_at → finished_at
+            let (total, avg, median) = if let Some(s) = self.current_session.as_ref() {
+                let t_end = s.finished_at.unwrap_or_else(std::time::Instant::now);
+                let total = t_end.saturating_duration_since(s.started_at).as_secs();
+                // Tính per-invoice durations từ invoice_times (cộng hệ thống AI + ECUS mỗi invoice).
+                // Dùng approach: sort theo start time, dur = next_start - this_start (invoice cuối → finished_at).
+                let mut starts: Vec<std::time::Instant> = s.invoice_times.values().copied().collect();
+                starts.sort();
+                let mut durs: Vec<u64> = Vec::new();
+                for (i, t_start) in starts.iter().enumerate() {
+                    let t_next = starts.get(i + 1).copied().unwrap_or(t_end);
+                    durs.push(t_next.saturating_duration_since(*t_start).as_secs());
+                }
+                let avg = if durs.is_empty() { 0 } else {
+                    durs.iter().sum::<u64>() / durs.len() as u64
+                };
+                let median = if durs.is_empty() { 0 } else {
+                    let mut sorted = durs.clone();
+                    sorted.sort();
+                    let mid = sorted.len() / 2;
+                    if sorted.len() % 2 == 0 {
+                        (sorted[mid - 1] + sorted[mid]) / 2
+                    } else {
+                        sorted[mid]
+                    }
+                };
+                (total, avg, median)
+            } else { (0, 0, 0) };
+            (done, err, warn, total, avg, median)
         };
 
-        // Patch 37.63.36: khi done → modal rộng hơn + title đổi màu.
+        // Patch 37.63.38: khi done → modal cố định 480×380 GIỮA màn hình.
         let window_size = if all_done {
-            [520.0_f32, 100.0_f32 + (stt_lines.len() as f32 * 26.0_f32).min(400.0_f32)]
+            [480.0_f32, 380.0_f32]
         } else if show_details {
             [560.0_f32, 480.0_f32]
         } else {
             [460.0_f32, 300.0_f32]
         };
 
-        // Patch 37.63.31 → 37.63.36: Position top-right (cách top+right 50px) + always on top layer.
-        // User cần thấy progress popup khi ECUS5 là active window.
+        // Patch 37.63.31 → 37.63.38: progress hiển thị top-right, result modal GIỮA màn hình.
+        let (anchor_align, anchor_offset) = if all_done {
+            (egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        } else {
+            (egui::Align2::RIGHT_TOP, egui::vec2(-50.0_f32, 50.0_f32))
+        };
         egui::Window::new(title)
             .collapsible(false).resizable(false)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-50.0_f32, 50.0_f32))
+            .anchor(anchor_align, anchor_offset)
             .order(egui::Order::Foreground)
             .fixed_size(window_size)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
-                // ── Header: thời gian + batch_id + nút X đóng
+                // ── Header: progress mode hiện timer; done mode CHỈ nút X (không timer).
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("⏱ {}", elapsed))
-                        .color(Color32::from_rgb(140, 170, 200)));
-                    if let Some(bid) = batch_id {
+                    if !all_done {
+                        ui.label(RichText::new(format!("⏱ {}", elapsed))
+                            .color(Color32::from_rgb(140, 170, 200)));
+                        if let Some(bid) = batch_id {
+                            ui.separator();
+                            ui.label(RichText::new(format!("JOB #{}", bid)).strong());
+                        }
                         ui.separator();
-                        ui.label(RichText::new(format!("JOB #{}", bid)).strong());
+                        let breakdown = if n_export_sel > 0 && n_import_sel > 0 {
+                            format!("{} invoice ({} XK + {} NK)",
+                                session_ids.len(), n_export_sel, n_import_sel)
+                        } else {
+                            format!("{} invoice", session_ids.len())
+                        };
+                        ui.label(RichText::new(breakdown)
+                            .color(Color32::from_rgb(140, 170, 200)));
                     }
-                    ui.separator();
-                    // Patch 37.35: Hiển thị cả total pipeline + breakdown theo flow,
-                    // giúp hiểu progress bar "0/3 xong" (batch hiện tại) vs 7 invoice (tổng).
-                    let breakdown = if n_export_sel > 0 && n_import_sel > 0 {
-                        format!("{} invoice ({} XK + {} NK)", session_ids.len(), n_export_sel, n_import_sel)
-                    } else {
-                        format!("{} invoice", session_ids.len())
-                    };
-                    ui.label(RichText::new(breakdown)
-                        .color(Color32::from_rgb(140, 170, 200)));
 
-                    // X close button bên phải
+                    // X close button bên phải (cả 2 mode)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(RichText::new("✕").size(14.0)
                             .color(Color32::from_rgb(220, 90, 90))).clicked() {
@@ -2984,83 +3005,112 @@ impl ToKhaiApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                // ── Patch 37.63.36: khi all_done → render SUMMARY RESULT thay vì
-                // giữ AI/ECUS progress labels (vì chúng thành stale data gây rối).
-                if all_done {
-                    // Dòng tổng kết với 3 pill
-                    ui.horizontal_wrapped(|ui| {
-                        if done_count > 0 {
-                            ui.add(egui::Label::new(RichText::new(
-                                format!("✅ {} thành công", done_count))
-                                .size(14.5).strong()
-                                .background_color(Color32::from_rgb(16, 94, 60))
-                                .color(Color32::from_rgb(220, 252, 231))));
-                        }
-                        if err_count > 0 {
-                            ui.add_space(6.0_f32);
-                            ui.add(egui::Label::new(RichText::new(
-                                format!("❌ {} lỗi", err_count))
-                                .size(14.5).strong()
-                                .background_color(Color32::from_rgb(127, 29, 29))
-                                .color(Color32::from_rgb(254, 226, 226))));
-                        }
-                        if warn_count > 0 {
-                            ui.add_space(6.0_f32);
-                            ui.add(egui::Label::new(RichText::new(
-                                format!("⚠ {} cảnh báo", warn_count))
-                                .size(14.5).strong()
-                                .background_color(Color32::from_rgb(120, 53, 15))
-                                .color(Color32::from_rgb(254, 215, 170))));
-                        }
-                    });
-
-                    ui.add_space(10.0_f32);
+                if !all_done {
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(6.0_f32);
-                    ui.label(RichText::new("Chi tiết từng hồ sơ:")
-                        .size(12.5).color(Color32::from_rgb(140, 150, 170)));
-                    ui.add_space(4.0_f32);
+                    ui.add_space(8.0);
+                } else {
+                    ui.add_space(2.0);
+                }
 
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0_f32)
-                        .auto_shrink([false, true])
+                // ── Patch 37.63.36 → 37.63.38: all_done → render STATS (no detail list, no timer).
+                if all_done {
+                    let fmt = |sec: u64| -> String {
+                        let m = sec / 60; let s = sec % 60;
+                        if m > 0 { format!("{}m {:02}s", m, s) } else { format!("{}s", s) }
+                    };
+
+                    // Big center title
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0_f32);
+                        ui.label(RichText::new("🏁  Hoàn tất").size(22.0).strong()
+                            .color(Color32::from_rgb(90, 200, 120)));
+                    });
+                    ui.add_space(14.0_f32);
+
+                    // Grid 2 cột: metric name | value
+                    egui::Grid::new("job_result_stats")
+                        .num_columns(2)
+                        .spacing([24.0_f32, 12.0_f32])
+                        .min_col_width(200.0_f32)
                         .show(ui, |ui| {
-                            for (inv_no, label, color) in &stt_lines {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(
-                                        RichText::new(format!("#{}", inv_no))
-                                            .size(12.5).monospace()
-                                            .color(Color32::from_rgb(170, 180, 200))));
-                                    ui.separator();
-                                    ui.label(RichText::new(label).size(12.5)
-                                        .color(*color).strong());
-                                });
-                                ui.add_space(2.0_f32);
+                            let label_color = Color32::from_rgb(160, 170, 190);
+                            let val_size = 15.0_f32;
+
+                            ui.label(RichText::new("Tổng số tờ khai xử lý")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(session_ids.len().to_string())
+                                .size(val_size).strong()
+                                .color(Color32::from_rgb(220, 230, 250)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("✅ Thành công")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(done_count.to_string())
+                                .size(val_size).strong()
+                                .color(Color32::from_rgb(90, 200, 120)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("❌ Lỗi")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(err_count.to_string())
+                                .size(val_size).strong()
+                                .color(if err_count > 0 {
+                                    Color32::from_rgb(230, 100, 100)
+                                } else { Color32::from_rgb(140, 150, 170) }));
+                            ui.end_row();
+
+                            if warn_count > 0 {
+                                ui.label(RichText::new("⚠ Cảnh báo")
+                                    .size(13.0).color(label_color));
+                                ui.label(RichText::new(warn_count.to_string())
+                                    .size(val_size).strong()
+                                    .color(Color32::from_rgb(230, 170, 60)));
+                                ui.end_row();
                             }
+
+                            ui.label(RichText::new("⏱ Tổng thời gian")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(fmt(total_sec))
+                                .size(val_size).strong()
+                                .color(Color32::from_rgb(140, 190, 240)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Trung bình / tờ khai")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(fmt(avg_sec))
+                                .size(val_size).strong()
+                                .color(Color32::from_rgb(200, 210, 230)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Trung vị / tờ khai")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(fmt(median_sec))
+                                .size(val_size).strong()
+                                .color(Color32::from_rgb(200, 210, 230)));
+                            ui.end_row();
                         });
 
-                    ui.add_space(12.0_f32);
+                    ui.add_space(20.0_f32);
+                    ui.separator();
+                    ui.add_space(10.0_f32);
+
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new(
                                     RichText::new("✓ Đóng").size(13.5).strong()
                                         .color(Color32::WHITE))
                                     .fill(Color32::from_rgb(34, 139, 94))
-                                    .min_size(egui::vec2(110.0_f32, 32.0_f32))
+                                    .min_size(egui::vec2(110.0_f32, 34.0_f32))
                                     .rounding(6.0_f32))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked() { close_now = true; }
                             ui.add_space(8.0_f32);
-                            ui.label(RichText::new("Không tự đóng — bấm Đóng khi xem xong")
+                            ui.label(RichText::new("Tự đóng khi scheduler scan tiếp theo")
                                 .size(11.0).color(Color32::GRAY).italics());
                         });
                     });
 
-                    // KHÔNG render tiếp AI/ECUS blocks → return early khỏi body closure
                     return;
                 }
 
