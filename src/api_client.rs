@@ -364,7 +364,15 @@ impl ApiClient {
     ///
     /// Form parts: file_{i}_{j} (i=index invoice, j=index file trong invoice).
     pub fn upload_batch(&self, flow: FlowType, items: &[BatchItemMeta]) -> Result<BatchCreateResponse> {
-        let url = format!("{}/api/ecus/batch", self.base_url);
+        // Backward compat: default autostart=true (chạy AI ngay).
+        self.upload_batch_with_options(flow, items, true)
+    }
+
+    /// Patch 37.63.18: upload với kiểm soát autostart. USER = false (chỉ lưu file,
+    /// WORKER sẽ trigger AI sau); WORKER = true.
+    pub fn upload_batch_with_options(&self, flow: FlowType, items: &[BatchItemMeta],
+                                     autostart: bool) -> Result<BatchCreateResponse> {
+        let url = format!("{}/api/ecus/batch?autostart={}", self.base_url, autostart);
 
         // Build items JSON
         let items_json: Vec<serde_json::Value> = items.iter().enumerate().map(|(i, it)| {
@@ -564,6 +572,32 @@ impl ApiClient {
             .map_err(|e| anyhow!("JSON: {}", e))?;
         if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
         Ok(api.data.unwrap_or_default())
+    }
+
+    /// Patch 37.63.18: WORKER gọi backend KÍCH HOẠT AI batch cho các invoice đã upload.
+    /// Backend sẽ tạo batch gộp theo flow + submitAsync. WORKER không cần upload file
+    /// (file đã trên backend storage từ lúc USER upload).
+    ///
+    /// Response: (triggered, skipped, skipped_reasons).
+    pub fn worker_submit_invoices(&self, invoice_nos: &[String])
+        -> Result<(usize, usize, Vec<String>)>
+    {
+        let url = format!("{}/api/worker/invoices/submit", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let data = api.data.ok_or_else(|| anyhow!("empty data"))?;
+        let triggered = data.get("triggered").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let skipped = data.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let reasons = data.get("skipped_reasons")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        Ok((triggered, skipped, reasons))
     }
 
     /// Patch 37.63.13: WORKER fetch tất cả invoice trên backend (cross-user) để sync local.

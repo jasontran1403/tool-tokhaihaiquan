@@ -423,6 +423,14 @@ pub enum WorkerCmd {
     /// Worker tự check `now >= next_scan_at_unix` → nếu phải thì start JOB.
     /// (không dùng chrono scheduler riêng cho đơn giản + để UI thấy ngay).
     SchedulerTick,
+    /// Patch 37.63.18: USER upload-only. Chỉ upload file lên backend với autostart=false
+    /// (backend KHÔNG tự submit AI). Không pre_queue local, không subscribe batch.
+    /// File được lưu trên server storage, status backend = "uploaded". WORKER sẽ trigger
+    /// AI sau (qua Force xử lý hoặc Scheduler tick).
+    UploadOnly(Vec<i64>),
+    /// Patch 37.63.18: WORKER trigger backend submit AI cho các invoice đã upload.
+    /// Không upload file (file đã trên backend). Backend tự tạo batch + submitAsync.
+    WorkerTriggerSubmit(Vec<String>),
 }
 
 #[derive(Debug, Clone)]

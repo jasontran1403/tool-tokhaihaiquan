@@ -859,25 +859,27 @@ impl ToKhaiApp {
             );
             return;
         }
-        let ids: Vec<i64> = self.filtered_rows()
+        // Patch 37.63.18: map selected local IDs → invoice_nos (vì backend ID có thể
+        // khác local ID sau upsert_from_backend). Gửi lên backend endpoint trigger
+        // submit — backend sẽ tạo batch + chạy AI. WORKER KHÔNG chạy pipeline local
+        // (vì không có file — file ở backend storage từ lúc USER upload).
+        let invoice_nos: Vec<String> = self.filtered_rows()
             .iter()
             .filter(|r| self.selected_worker_force.contains(&r.id))
-            .map(|r| r.id)
-            .collect();
-        if ids.is_empty() {
-            self.flash("Chọn ít nhất 1 invoice trong bảng",
+            .filter(|r| r.status == InvoiceStatus::Uploaded)  // chỉ submit cái chưa xử lý
+            .map(|r| r.invoice_no.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter().collect();
+        if invoice_nos.is_empty() {
+            self.flash("Chọn ít nhất 1 invoice ở trạng thái 'Chờ xử lý'",
                        Color32::from_rgb(220, 160, 70));
             return;
         }
         self.push_log(LogLevel::Info, format!(
-            "⚡ Worker FORCE: xử lý {} invoice (bỏ qua scheduler 30'/lần)",
-            ids.len()
+            "⚡ WORKER Force: yêu cầu backend xử lý {} invoice",
+            invoice_nos.len()
         ));
-        // force=true (xoá ai_data_json cũ nếu có), skip_ecus=false (full pipeline),
-        // start_step=Full. Giống flow Admin.
-        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
-            ids, true, false, EcusStartStep::Full,
-        ));
+        let _ = self.worker.cmd_tx.send(WorkerCmd::WorkerTriggerSubmit(invoice_nos));
         self.selected_worker_force.clear();
     }
 
@@ -1411,18 +1413,14 @@ impl ToKhaiApp {
         let Some(started) = self.pending_user_auto_upload else { return; };
         if started.elapsed().as_millis() < 500 { return; }
         self.pending_user_auto_upload = None;
-        // Lấy tất cả invoice status=Uploaded của mình (chưa upload backend)
         let ids: Vec<i64> = self.rows_all.iter()
             .filter(|r| r.status == InvoiceStatus::Uploaded)
             .map(|r| r.id).collect();
         if ids.is_empty() { return; }
-        self.push_log(LogLevel::Info, format!(
-            "☁ USER auto-upload {} invoice lên backend...", ids.len()
-        ));
-        // force=false, skip_ecus=true (USER không chạy ECUS — WORKER sẽ làm sau)
-        let _ = self.worker.cmd_tx.send(WorkerCmd::Process(
-            ids, false, true, EcusStartStep::Full,
-        ));
+        // Patch 37.63.18: dùng WorkerCmd::UploadOnly — chỉ upload file lên backend
+        // với autostart=false → backend KHÔNG tự chạy AI. Status giữ "uploaded".
+        // WORKER sẽ trigger AI sau (Force / Scheduler tick).
+        let _ = self.worker.cmd_tx.send(WorkerCmd::UploadOnly(ids));
     }
 
     fn action_process(&mut self, force: bool) {

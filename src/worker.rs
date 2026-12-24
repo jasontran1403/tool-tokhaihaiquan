@@ -544,6 +544,76 @@ fn run_loop(
                 // Giả lập JOB xong ngay (phase sau: đặt ở cuối run_upload_and_wait + handle_ecus_stage)
                 finish_scheduler_job(&msg_tx);
             }
+
+            // ─── Patch 37.63.18 ───
+            WorkerCmd::UploadOnly(ids) => {
+                // USER tool upload-only: file lên backend, status="uploaded", KHÔNG submit AI.
+                if let Some(api_ref) = api.as_ref() {
+                    api_ref.set_token(token_handle.read().unwrap().clone());
+                }
+                let (export_ids, import_ids) = split_ids_by_flow(&db, &ids);
+                let api_ref = api.as_ref();
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: format!("☁ USER upload-only {} invoice (không trigger AI)", ids.len()) });
+                for (lbl, grp) in [("EXPORT", &export_ids), ("IMPORT", &import_ids)] {
+                    if grp.is_empty() { continue; }
+                    match api_ref {
+                        Some(api_c) => {
+                            match batch_upload_phase_with_options(&db, api_c, grp, false, &msg_tx, false) {
+                                Ok(Some(bid)) => {
+                                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                                        message: format!("✓ Upload {} xong → batch #{} (chờ WORKER trigger AI)",
+                                            lbl, bid) });
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                                        message: format!("❌ Upload {} fail: {}", lbl, e) });
+                                }
+                            }
+                        }
+                        None => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                                message: "ApiClient chưa khởi tạo".into() });
+                        }
+                    }
+                }
+                let _ = msg_tx.send(WorkerMsg::AllChanged);
+            }
+
+            WorkerCmd::WorkerTriggerSubmit(invoice_nos) => {
+                // WORKER trigger backend submit AI cho các invoice uploaded.
+                if invoice_nos.is_empty() { continue; }
+                if let Some(api_ref) = api.as_ref() {
+                    api_ref.set_token(token_handle.read().unwrap().clone());
+                }
+                let n = invoice_nos.len();
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: format!("🚀 Yêu cầu backend xử lý {} invoice...", n) });
+                match api.as_ref() {
+                    Some(api_c) => {
+                        match api_c.worker_submit_invoices(&invoice_nos) {
+                            Ok((triggered, skipped, reasons)) => {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                                    message: format!("✓ Backend đã nhận: {} xử lý, {} bỏ qua",
+                                        triggered, skipped) });
+                                if !reasons.is_empty() {
+                                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                        message: format!("⚠ Bỏ qua: {}", reasons.join(", ")) });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                                    message: format!("❌ Trigger submit fail: {}", e) });
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                            message: "ApiClient chưa khởi tạo".into() });
+                    }
+                }
+            }
         }
     }
 }
@@ -649,6 +719,18 @@ fn batch_upload_phase(
     force: bool,
     msg_tx: &Sender<WorkerMsg>,
 ) -> Result<Option<i64>> {
+    // Backward compat: legacy call → autostart=true (chạy AI ngay sau upload).
+    batch_upload_phase_with_options(db, api, ids, force, msg_tx, true)
+}
+
+fn batch_upload_phase_with_options(
+    db: &Db,
+    api: &ApiClient,
+    ids: &[i64],
+    force: bool,
+    msg_tx: &Sender<WorkerMsg>,
+    autostart: bool,
+) -> Result<Option<i64>> {
     let mut items: Vec<BatchItemMeta> = Vec::new();
     let mut item_ids: Vec<i64> = Vec::new();
     let mut flow_opt: Option<FlowType> = None;
@@ -707,7 +789,7 @@ fn batch_upload_phase(
                          items.len(), flow.as_str()) });
 
     let mut returned_batch_id: Option<i64> = None;
-    match api.upload_batch(flow, &items) {
+    match api.upload_batch_with_options(flow, &items, autostart) {
         Ok(resp) => {
             if resp.success {
                 returned_batch_id = resp.batch_id;
