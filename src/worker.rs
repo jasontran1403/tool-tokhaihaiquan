@@ -1280,7 +1280,9 @@ fn handle_ecus_stage(
             }
         };
 
-        match crate::automation::run(inv.flow, &ai_data, xlsx_path_opt.as_deref(),
+        // Patch 37.63.39: pass invoice_no để timing log ghi đúng tên hồ sơ.
+        match crate::automation::run(&inv.invoice_no, inv.flow, &ai_data,
+                                      xlsx_path_opt.as_deref(),
                                       start_step, final_action, stopped.clone(), progress_cb) {
             Ok(result) => {
                 // Patch 37.62: lưu STT (nếu đọc được) trước khi set status Done,

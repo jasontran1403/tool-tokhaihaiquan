@@ -5,6 +5,8 @@
 pub mod flight_rules;
 // Patch 37.59: sanitize xlsx trước khi đưa cho ECUS5 (fix GemBox "Value cannot be null")
 pub mod xlsx_sanitize;
+// Patch 37.63.39: timing instrumentation — ghi log ms per field/step vào file .txt
+pub mod timing;
 
 #[cfg(windows)]
 pub mod dialog;
@@ -22,8 +24,10 @@ use std::sync::Arc;
 
 /// Entry point: xử lý 1 tờ khai theo flow (IDA cho Import, EDA cho Export).
 /// Patch 37.18: Thêm final_action — hành động cuối sau khi tạo xong (đóng form / TK Mới / chuyển flow).
+/// Patch 37.63.39: Thêm invoice_no — để timing log ghi đúng tên hồ sơ.
 #[cfg(windows)]
 pub fn run(
+    invoice_no: &str,
     flow: FlowType,
     data: &AiExtractData,
     xlsx_path: Option<&Path>,
@@ -53,18 +57,43 @@ pub fn run(
     };
     let xlsx_ref: Option<&Path> = sanitized_owned.as_deref();
 
-    match flow {
+    // Patch 37.63.39: mở session timing cho invoice này.
+    let extra = match xlsx_ref {
+        Some(p) => format!("xlsx={}", p.file_name()
+            .and_then(|s| s.to_str()).unwrap_or("?")),
+        None => String::new(),
+    };
+    timing::begin_invoice(invoice_no, flow.as_str(), &extra);
+
+    let result = match flow {
         FlowType::Export => {
             let xlsx = xlsx_ref
-                .ok_or_else(|| anyhow::anyhow!("Export cần file HANG XUAT xlsx"))?;
-            ecus::run_export_pipeline(data, xlsx, start_step, final_action, stopped, progress)
+                .ok_or_else(|| anyhow::anyhow!("Export cần file HANG XUAT xlsx"));
+            match xlsx {
+                Ok(xp) => ecus::run_export_pipeline(data, xp, start_step, final_action, stopped, progress),
+                Err(e) => Err(e),
+            }
         }
         FlowType::Import => ecus::run_import_pipeline(data, xlsx_ref, start_step, final_action, stopped, progress),
-    }
+    };
+
+    // Patch 37.63.39: đóng session timing — ghi outcome + STT.
+    let (outcome, stt) = match &result {
+        Ok(r) => ("OK", r.so_to_khai.as_deref()),
+        Err(e) => {
+            // Log error ngắn gọn vào footer
+            tracing::warn!("[timing] invoice={} err={}", invoice_no, e);
+            ("ERR", None)
+        }
+    };
+    timing::end_invoice(outcome, stt);
+
+    result
 }
 
 #[cfg(not(windows))]
 pub fn run(
+    _invoice_no: &str,
     _flow: FlowType,
     _data: &AiExtractData,
     _xlsx_path: Option<&Path>,
