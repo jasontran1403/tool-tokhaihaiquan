@@ -1939,6 +1939,8 @@ impl ToKhaiApp {
     }
 
     /// Exit mini mode: restore full window + decorations + unpin.
+    /// Patch 37.63.37: KHÔNG clear session nữa — vì có thể exit do all_done
+    /// (user cần đọc result modal). Caller nào cần stop thì tự clear session.
     fn exit_mini_mode(&mut self, ctx: &egui::Context) {
         if !self.mini_mode { return; }
         self.mini_mode = false;
@@ -1948,8 +1950,6 @@ impl ToKhaiApp {
         // Gỡ keyboard hook nếu từng cài (defensive — tránh hook sót từ session cũ)
         #[cfg(windows)]
         uninstall_keyboard_block();
-        // ĐÓNG session nếu Stop manual (session chưa kịp set finished_at)
-        self.current_session = None;
     }
 
     /// Bắt đầu / tiếp tục chế độ tự động
@@ -2063,6 +2063,9 @@ impl ToKhaiApp {
 
     fn action_auto_stop(&mut self) {
         self.auto_mode = AutoMode::Off;
+        // Patch 37.63.37: exit_mini_mode không còn clear session, nên stop manual
+        // phải tự clear ở đây để session dừng hẳn + modal biến mất ngay.
+        self.current_session = None;
         self.push_log(LogLevel::Info, "⏹ Tắt chế độ tự động");
         // Set TRỰC TIẾP atomic → ECUS loop break ngay sau invoice hiện tại,
         // KHÔNG đợi queued process cmd xử lý xong.
@@ -4447,7 +4450,20 @@ impl eframe::App for ToKhaiApp {
         // ── Reconcile mini_mode vs auto_mode ──
         // Vào mini mode khi Auto đang Running/Paused.
         // Ra khi Off (user bấm Stop / finished).
-        let should_be_mini = matches!(self.auto_mode, AutoMode::Running | AutoMode::Paused);
+        //
+        // Patch 37.63.37: ngoài auto_mode, còn phải vào mini_mode khi WORKER có
+        // session ECUS đang chạy (session.is_some() + !skip_ecus + chưa all_done).
+        // Lý do: ECUS5 chỉ nhận input khi là foreground window. Nếu tool WORKER
+        // chiếm full screen + AlwaysOnTop → ECUS5 bị che → automation click không
+        // tới form được. Thu nhỏ tool về góc phải (mini_popup) để lộ ECUS5 ra.
+        // Khi all_done → exit mini_mode để show result modal full-size cho user đọc.
+        let worker_session_running = {
+            if let Some(s) = self.current_session.as_ref() {
+                !s.skip_ecus && s.finished_at.is_none() && self.ui_role == UiRole::Worker
+            } else { false }
+        };
+        let should_be_mini = matches!(self.auto_mode, AutoMode::Running | AutoMode::Paused)
+                           || worker_session_running;
         if should_be_mini && !self.mini_mode { self.enter_mini_mode(ctx); }
         if !should_be_mini && self.mini_mode { self.exit_mini_mode(ctx); }
 
@@ -4791,4 +4807,3 @@ pub fn next_half_hour_mark_unix() -> i64 {
     let next = base + chrono::Duration::minutes(target_min);
     next.timestamp()
 }
-// test
