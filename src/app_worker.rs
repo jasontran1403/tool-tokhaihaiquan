@@ -114,6 +114,21 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("⚙ WORKER Dashboard")
             .size(13.5).strong().color(Color32::from_rgb(140, 100, 220)));
+        ui.separator();
+        // Patch 37.63.27: nút DEV Reset ALL — xóa toàn bộ invoice + files cả backend + local
+        if ui.add(egui::Button::new(RichText::new("☢ DEV: Reset ALL").size(11.0)
+                .color(Color32::WHITE))
+                .fill(Color32::from_rgb(140, 40, 40))
+                .min_size(egui::vec2(0.0_f32, BTN_H_W - 4.0_f32))
+                .rounding(4.0_f32))
+            .on_hover_text(
+                "⚠ XÓA TẤT CẢ invoice + files trên server + local. Không khôi phục được!\n\
+                 Dùng để reset test data."
+            )
+            .clicked()
+        {
+            app.action_worker_reset_all();
+        }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))

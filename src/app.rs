@@ -944,6 +944,54 @@ impl ToKhaiApp {
     ///     (có số tờ khai), hoặc `error` nếu lỗi.
     ///   - Tool khởi động lại → `db.mark_orphans_as_ready()` reset mọi `ecus_processing`
     ///     chưa complete thành `ready` → user bấm lại để tạo từ đầu.
+    /// Patch 37.63.27: WORKER bấm "Reset ALL" (dev-only) → xóa toàn bộ:
+    ///  - Backend: invoice + batch + notification + storage folder
+    ///  - Local WORKER SQLite: tất cả invoice
+    ///  - Local WORKER temp folder tải file (tokhai_tool/ecus_dl)
+    ///  - USER tool (qua WS invoice_deleted) tự clear local của mình
+    pub fn action_worker_reset_all(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e));
+                return;
+            }
+        };
+        api.set_token(Some(auth.token));
+        match api.worker_reset_all() {
+            Ok((nv, nb, nn)) => {
+                self.push_log(LogLevel::Success, format!(
+                    "☢ Reset backend: {} invoice, {} batch, {} notification đã xóa",
+                    nv, nb, nn
+                ));
+                // Xóa local SQLite
+                let n_local = self.db.list_all_rows()
+                    .map(|rows| {
+                        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+                        self.db.delete_many(&ids).unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                self.push_log(LogLevel::Info, format!(
+                    "🗑 Local WORKER xóa {} invoice", n_local));
+                // Xóa temp folder tải file
+                let temp_root = std::env::temp_dir().join("tokhai_tool").join("ecus_dl");
+                if temp_root.exists() {
+                    let _ = std::fs::remove_dir_all(&temp_root);
+                    self.push_log(LogLevel::Info, format!(
+                        "🗑 Xóa temp folder: {}", temp_root.display()));
+                }
+                self.selected_worker_force.clear();
+                self.reload_rows();
+                self.flash("Reset toàn bộ thành công", Color32::from_rgb(90, 180, 110));
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Reset fail: {}", e));
+                self.flash(format!("Reset lỗi: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
+    }
+
     pub fn action_worker_start_ecus(&mut self) {
         if self.scheduler_state != WorkerScheduler::Idle {
             self.flash("Dừng scheduler trước khi tạo tờ khai thủ công",
@@ -1438,6 +1486,21 @@ impl ToKhaiApp {
                                 "✅ Batch #{} xong — đồng bộ state từ backend", batch_id
                             ));
                             self.sync_worker_state_once();
+                            // Patch 37.63.27: nếu Scheduler đang chạy → auto chạy ECUS
+                            // cho các invoice vừa chuyển thành ready (AI xong).
+                            if !matches!(self.scheduler_state, WorkerScheduler::Idle) {
+                                let ready_ids: Vec<i64> = self.rows_all.iter()
+                                    .filter(|r| r.status == InvoiceStatus::Ready)
+                                    .map(|r| r.id).collect();
+                                if !ready_ids.is_empty() {
+                                    self.push_log(LogLevel::Info, format!(
+                                        "🤖 Scheduler auto: tạo tờ khai cho {} invoice ready",
+                                        ready_ids.len()
+                                    ));
+                                    let _ = self.worker.cmd_tx.send(
+                                        WorkerCmd::DownloadAndRunEcus(ready_ids));
+                                }
+                            }
                         }
                         UiRole::User if is_me => {
                             self.sync_user_state_once();

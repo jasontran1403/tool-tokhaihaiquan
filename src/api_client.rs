@@ -606,6 +606,23 @@ impl ApiClient {
         api.data.ok_or_else(|| anyhow!("empty data"))
     }
 
+    /// Patch 37.63.27: WORKER reset toàn bộ data backend (dev-only).
+    /// Trả về (invoices, batches, notifications) count đã xóa.
+    pub fn worker_reset_all(&self) -> Result<(i64, i64, i64)> {
+        let url = format!("{}/api/worker/reset-all", self.base_url);
+        let resp = self.with_auth(self.http.post(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let d = api.data.unwrap_or(serde_json::Value::Null);
+        let nv = d.get("invoices").and_then(|v| v.as_i64()).unwrap_or(0);
+        let nb = d.get("batches").and_then(|v| v.as_i64()).unwrap_or(0);
+        let nn = d.get("notifications").and_then(|v| v.as_i64()).unwrap_or(0);
+        Ok((nv, nb, nn))
+    }
+
     /// Patch 37.63.24: WORKER fetch ai_data_json raw của 1 invoice (bất kể owner).
     /// Lưu vào local SQLite WORKER → pipeline ECUS dùng điền form.
     /// Trả về Some(raw_json_string) nếu có, None nếu chưa có AI data.

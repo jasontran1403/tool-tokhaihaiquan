@@ -520,43 +520,43 @@ fn run_loop(
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
                     message: "🔎 Scheduler scan START — tìm invoice chưa xử lý...".into() });
 
-                // SKELETON: scan DB local invoice status = uploaded
-                // (phase sau: thay bằng call `/api/worker/pending` lấy invoice của MỌI user)
+                // Patch 37.63.27: scheduler job thực sự:
+                //  1) Invoice status=Uploaded → gửi WorkerTriggerSubmit (backend submit AI)
+                //  2) Invoice status=Ready → gửi DownloadAndRunEcus (ECUS automation)
+                // Fire-and-forget: scheduler job xong ngay sau khi gửi cmd.
+                // AI xong (async) sẽ bắn BatchDoneSyncHint → app auto tiếp tục cho ready.
                 let rows = db.list_all_rows().unwrap_or_default();
+                let uploaded_nos: Vec<String> = rows.iter()
+                    .filter(|r| r.status == InvoiceStatus::Uploaded)
+                    .map(|r| r.invoice_no.clone()).collect();
+                let ready_ids: Vec<i64> = rows.iter()
+                    .filter(|r| r.status == InvoiceStatus::Ready)
+                    .map(|r| r.id).collect();
                 let xk = rows.iter().filter(|r|
                     r.flow == FlowType::Export
                     && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
-                    && r.cross_warning.is_none()
                 ).count();
                 let nk = rows.iter().filter(|r|
                     r.flow == FlowType::Import
                     && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
-                    && r.cross_warning.is_none()
-                ).count();
-                let warn_skip = rows.iter().filter(|r|
-                    r.status == InvoiceStatus::Warning || r.cross_warning.is_some()
                 ).count();
                 let _ = msg_tx.send(WorkerMsg::SchedulerScanned {
-                    xk, nk, warning_skipped: warn_skip,
+                    xk, nk, warning_skipped: 0,
                 });
 
-                // Phase sau: nếu có invoice → compose ids rồi gọi lại
-                // handle_add_folders + run_upload_and_wait + handle_ecus_stage như WorkerCmd::Process.
-                // Skeleton: chỉ log và chờ.
-                let total = xk + nk;
-                if total > 0 {
-                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                        message: format!(
-                            "⚙ SKELETON: scheduler sẽ xử lý {} invoice ({} XK + {} NK). \
-                             Logic batch AI + ECUS sẽ gắn ở patch tiếp theo.",
-                            total, xk, nk
-                        )});
-                } else {
-                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                        message: "Không có invoice mới cần xử lý.".into() });
+                let n_upl = uploaded_nos.len();
+                let n_ready = ready_ids.len();
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: format!("⚙ Scheduler quét: {} upload cần submit AI, {} ready cần tạo tờ khai",
+                        n_upl, n_ready) });
+
+                if n_upl > 0 {
+                    let _ = cmd_tx_self.send(WorkerCmd::WorkerTriggerSubmit(uploaded_nos));
+                }
+                if n_ready > 0 {
+                    let _ = cmd_tx_self.send(WorkerCmd::DownloadAndRunEcus(ready_ids));
                 }
 
-                // Giả lập JOB xong ngay (phase sau: đặt ở cuối run_upload_and_wait + handle_ecus_stage)
                 finish_scheduler_job(&msg_tx);
             }
 
