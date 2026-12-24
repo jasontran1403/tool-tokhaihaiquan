@@ -59,6 +59,17 @@ pub struct WsEvent {
     pub step: Option<String>,
     #[serde(default)]
     pub pct: Option<f32>,
+    /// Patch 37.63.42: fields cho event = "ecus_batch_done"
+    #[serde(default)]
+    pub success_count: Option<i32>,
+    #[serde(default)]
+    pub failed_count: Option<i32>,
+    #[serde(default)]
+    pub first_error_invoice_no: Option<String>,
+    #[serde(default)]
+    pub first_error_message: Option<String>,
+    #[serde(default)]
+    pub total_ms: Option<i64>,
 }
 
 /// 1 invoice trong event job_done

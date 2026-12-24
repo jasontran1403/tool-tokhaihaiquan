@@ -15,7 +15,7 @@
 //! Module này KHÔNG đụng vào state của `ToKhaiApp` ngoài field public cần đọc.
 //! Toàn bộ dispatch nằm trong `app.rs::update()`.
 
-use crate::app::{AiDataState, ToKhaiApp};
+use crate::app::{AiDataState, EcusBatchResult, ToKhaiApp};
 use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -91,6 +91,8 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     app.ui_view_data(ctx);
     render_reconcile_modal(app, ctx);
     render_notification_popup(app, ctx);
+    // Patch 37.63.42: Popup "🏁 Hoàn tất tạo tờ khai" khi WORKER done batch
+    render_ecus_batch_result_popup(app, ctx);
     // Patch 37.63.6: Popup confirm xóa invoice
     render_delete_confirm_popup(app, ctx);
     // Patch 37.63.15: Popup lớn khi xóa bị chặn vì invoice đang xử lý
@@ -777,4 +779,134 @@ fn render_delete_confirm_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
     if cancel { app.pending_user_delete = None; }
     if do_delete { app.action_user_delete_confirmed(); }
+}
+
+/// Patch 37.63.42: Popup USER khi WORKER hoàn tất 1 batch ECUS automation.
+/// Layout copy từ ui_job_session_modal (all_done mode) nhưng content khác:
+///  - Thay total_time / avg / median bằng "Lỗi đầu tiên" (invoice_no + message)
+///  - Center màn hình, không auto-close, user bấm Đóng để dismiss
+///  - Modal mới replace cái cũ (set state = Some mới trong WorkerMsg::EcusBatchDone)
+fn render_ecus_batch_result_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    let Some(ref result) = app.ecus_batch_result_popup.clone() else { return; };
+
+    let mut close_now = false;
+    let has_err = result.failed_count > 0;
+    let title_text = if has_err {
+        if result.success_count > 0 {
+            "⚠  JOB WORKER hoàn tất"
+        } else {
+            "❌  JOB WORKER thất bại"
+        }
+    } else {
+        "✅  JOB WORKER hoàn tất"
+    };
+
+    egui::Window::new(title_text)
+        .collapsible(false).resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0_f32, 0.0_f32])
+        .order(egui::Order::Foreground)
+        .fixed_size([480.0_f32, if has_err { 320.0_f32 } else { 240.0_f32 }])
+        .show(ctx, |ui| {
+            // Title "🏁 Hoàn tất" sát window header
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("🏁  Hoàn tất").size(20.0).strong()
+                    .color(if has_err {
+                        Color32::from_rgb(230, 170, 60)
+                    } else {
+                        Color32::from_rgb(90, 200, 120)
+                    }));
+            });
+            ui.add_space(10.0_f32);
+
+            let label_color = Color32::from_rgb(160, 170, 190);
+            let val_size = 15.0_f32;
+            let total = result.success_count + result.failed_count;
+
+            egui::Grid::new("ecus_batch_result_grid")
+                .num_columns(2)
+                .spacing([24.0_f32, 12.0_f32])
+                .min_col_width(200.0_f32)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Tổng số tờ khai xử lý")
+                        .size(13.0).color(label_color));
+                    ui.label(RichText::new(total.to_string())
+                        .size(val_size).strong()
+                        .color(Color32::from_rgb(220, 230, 250)));
+                    ui.end_row();
+
+                    ui.label(RichText::new("✅ Thành công")
+                        .size(13.0).color(label_color));
+                    ui.label(RichText::new(result.success_count.to_string())
+                        .size(val_size).strong()
+                        .color(Color32::from_rgb(90, 200, 120)));
+                    ui.end_row();
+
+                    // Chỉ show "❌ Lỗi" row khi count > 0
+                    if result.failed_count > 0 {
+                        ui.label(RichText::new("❌ Lỗi")
+                            .size(13.0).color(label_color));
+                        ui.label(RichText::new(result.failed_count.to_string())
+                            .size(val_size).strong()
+                            .color(Color32::from_rgb(230, 100, 100)));
+                        ui.end_row();
+
+                        // Hiển thị thông tin lỗi ĐẦU TIÊN (các lỗi sau thường do lỗi đầu kéo theo)
+                        if let Some(err_no) = &result.first_error_invoice_no {
+                            ui.label(RichText::new("Invoice lỗi đầu tiên")
+                                .size(13.0).color(label_color));
+                            ui.label(RichText::new(format!("#{}", err_no))
+                                .size(val_size).strong().monospace()
+                                .color(Color32::from_rgb(230, 100, 100)));
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            // Mã lỗi detail (wrap full-width nếu dài)
+            if has_err {
+                if let Some(msg) = &result.first_error_message {
+                    if !msg.trim().is_empty() {
+                        ui.add_space(10.0_f32);
+                        ui.separator();
+                        ui.add_space(6.0_f32);
+                        ui.label(RichText::new("Lý do lỗi đầu tiên:")
+                            .size(12.5).color(label_color));
+                        ui.add_space(4.0_f32);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(45, 20, 20))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(120, 50, 50)))
+                            .rounding(4.0_f32)
+                            .inner_margin(egui::Margin::symmetric(10.0_f32, 6.0_f32))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).size(12.5)
+                                    .color(Color32::from_rgb(254, 200, 200)).monospace());
+                            });
+                    }
+                }
+            }
+
+            ui.add_space(14.0_f32);
+            ui.separator();
+            ui.add_space(8.0_f32);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(
+                            RichText::new("✓ Đóng").size(13.5).strong()
+                                .color(Color32::WHITE))
+                            .fill(Color32::from_rgb(34, 139, 94))
+                            .min_size(egui::vec2(110.0_f32, 34.0_f32))
+                            .rounding(6.0_f32))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+    if close_now {
+        app.ecus_batch_result_popup = None;
+    }
 }

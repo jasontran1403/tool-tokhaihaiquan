@@ -13,6 +13,17 @@ use std::sync::Arc;
 
 const MAX_LOG_LINES: usize = 500;
 
+/// Patch 37.63.42: payload data cho popup "🏁 Hoàn tất tạo tờ khai" ở USER tool.
+#[derive(Debug, Clone)]
+pub struct EcusBatchResult {
+    pub success_count: i32,
+    pub failed_count: i32,
+    pub first_error_invoice_no: Option<String>,
+    pub first_error_message: Option<String>,
+    pub total_ms: i64,
+    pub received_at: std::time::Instant,
+}
+
 pub struct ToKhaiApp {
     db: Db,
     worker: worker::Worker,
@@ -144,6 +155,12 @@ pub struct ToKhaiApp {
     /// True khi đã send ViewportCommand::WindowLevel(AlwaysOnTop). Dùng để tránh
     /// gửi command lặp mỗi frame + biết khi nào phải trả về Normal.
     pub session_viewport_pinned: bool,
+
+    // ─── Patch 37.63.42: USER modal popup khi WORKER hoàn tất batch ECUS ───
+    /// (success_count, failed_count, first_err_invoice_no, first_err_message, total_ms)
+    /// None = không hiển thị. Khi WS event "ecus_batch_done" đến → set = Some,
+    /// REPLACE giá trị cũ (modal mới luôn hiện thay cho cái chưa đóng).
+    pub ecus_batch_result_popup: Option<EcusBatchResult>,
 
     // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
     /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
@@ -408,6 +425,7 @@ impl ToKhaiApp {
             pending_focus_request: false,
             scheduler_setup_dialog: None,
             session_viewport_pinned: false,
+            ecus_batch_result_popup: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -1606,6 +1624,28 @@ impl ToKhaiApp {
                             self.sync_user_state_once();
                         }
                     }
+                }
+                WorkerMsg::EcusBatchDone { owner_id, success_count, failed_count,
+                    first_error_invoice_no, first_error_message, total_ms } => {
+                    // Patch 37.63.42: Chỉ USER (chính chủ) mới render popup kết quả.
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    if is_me && self.ui_role == UiRole::User {
+                        // REPLACE popup cũ nếu còn — user yêu cầu modal mới luôn hiện thay cho cái cũ
+                        self.ecus_batch_result_popup = Some(EcusBatchResult {
+                            success_count, failed_count,
+                            first_error_invoice_no: first_error_invoice_no.clone(),
+                            first_error_message: first_error_message.clone(),
+                            total_ms,
+                            received_at: std::time::Instant::now(),
+                        });
+                        self.push_log(LogLevel::Success, format!(
+                            "🏁 WORKER đã hoàn tất batch: {} thành công, {} lỗi",
+                            success_count, failed_count));
+                        // Trigger sync để UI table cũng cập nhật trạng thái mới nhất
+                        self.sync_user_state_once();
+                    }
+                    let _ = (first_error_invoice_no, first_error_message, total_ms);
                 }
                 WorkerMsg::BatchDoneSyncHint { owner_id, batch_id } => {
                     // Patch 37.63.19: Backend báo 1 AI batch xong → cần refresh state.

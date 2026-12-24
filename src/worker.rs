@@ -301,6 +301,19 @@ fn run_loop(
                     continue;
                 }
 
+                // Patch 37.63.42: ecus_batch_done — WORKER finish batch → USER popup
+                if ev.event == "ecus_batch_done" {
+                    let _ = msg_tx.send(WorkerMsg::EcusBatchDone {
+                        owner_id: ev.owner_id.unwrap_or(0),
+                        success_count: ev.success_count.unwrap_or(0),
+                        failed_count: ev.failed_count.unwrap_or(0),
+                        first_error_invoice_no: ev.first_error_invoice_no.clone(),
+                        first_error_message: ev.first_error_message.clone(),
+                        total_ms: ev.total_ms.unwrap_or(0),
+                    });
+                    continue;
+                }
+
                 // Patch 37.63.3: handle new_upload event (backend báo có USER vừa upload).
                 if ev.event == "new_upload" {
                     let owner_id = ev.owner_id.unwrap_or(0);
@@ -374,6 +387,10 @@ fn run_loop(
                 if let Some(api_ref) = api.as_ref() {
                     api_ref.set_token(token_handle.read().unwrap().clone());
                 }
+                // Patch 37.63.42: track ids + start time để sau PipelineFinished gom stats
+                // theo owner_id và notify USER.
+                let pipeline_start = std::time::Instant::now();
+                let pipeline_ids = ids.clone();
 
                 // Patch 37.39: PRE-MARK tất cả invoice được chọn sang Queued NGAY lập tức
                 // (trước khi split theo flow). Đảm bảo UI hiển thị đồng loạt "Đang xử lý data"
@@ -446,6 +463,13 @@ fn run_loop(
                 // Trước đây per-batch JobProgress.finished=true tự đóng popup → batch NK
                 // sau XK mất popup. Giờ chỉ event này mới đóng.
                 let _ = msg_tx.send(WorkerMsg::PipelineFinished);
+
+                // Patch 37.63.42: Gom stats + notify từng owner invoice đã xử lý.
+                // USER tool nhận WS → popup "🏁 Hoàn tất tạo tờ khai".
+                if let Some(api_ref) = api.as_ref() {
+                    let batch_total_ms = pipeline_start.elapsed().as_millis() as i64;
+                    notify_owners_ecus_batch_done(&db, api_ref, &pipeline_ids, batch_total_ms, &msg_tx);
+                }
             }
             WorkerCmd::StopAll => {
                 stopped.store(true, Ordering::SeqCst);
@@ -1527,4 +1551,80 @@ fn do_download_files(
         ok_ids.push(*id);
     }
     ok_ids
+}
+
+/// Patch 37.63.42: Sau 1 batch ECUS automation hoàn tất (nhiều invoice, có thể
+/// thuộc nhiều owner khác nhau), gom stats theo owner_id và gọi API để backend
+/// save notification + WS broadcast tới USER.
+///
+/// Flow:
+///   1. Fetch invoice list từ backend (worker_get_all_invoices) — có field owner_id
+///   2. Filter theo invoice_no của batch này (lấy từ local DB theo ids)
+///   3. Group by owner_id
+///   4. Mỗi owner: đếm success (status=done) / failed (status=error), lấy first error
+///   5. Call worker_notify_ecus_batch_done cho mỗi owner
+fn notify_owners_ecus_batch_done(
+    db: &Db,
+    api: &crate::api_client::ApiClient,
+    pipeline_ids: &[i64],
+    total_ms: i64,
+    msg_tx: &Sender<WorkerMsg>,
+) {
+    // 1. Lấy invoice_no local của batch
+    let batch_nos: Vec<String> = match db.get_invoice_nos(pipeline_ids) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("[notify] get_invoice_nos fail: {}", e) });
+            return;
+        }
+    };
+    if batch_nos.is_empty() { return; }
+    let batch_set: std::collections::HashSet<String> = batch_nos.iter().cloned().collect();
+
+    // 2. Fetch toàn bộ invoice từ backend (có owner_id)
+    let all = match api.worker_get_all_invoices() {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("[notify] worker_get_all_invoices fail: {}", e) });
+            return;
+        }
+    };
+
+    // 3. Group invoice (trong batch) by owner_id
+    use std::collections::HashMap;
+    let mut by_owner: HashMap<i64, Vec<&crate::api_client::UserInvoiceRow>> = HashMap::new();
+    for inv in &all {
+        if !batch_set.contains(&inv.invoice_no) { continue; }
+        let Some(oid) = inv.owner_id else { continue; };
+        by_owner.entry(oid).or_default().push(inv);
+    }
+
+    // 4+5. Cho mỗi owner: đếm + call API
+    for (owner_id, invs) in by_owner {
+        let success_count = invs.iter().filter(|i| i.status == "done").count() as i32;
+        let failed_count = invs.iter().filter(|i| i.status == "error").count() as i32;
+        if success_count == 0 && failed_count == 0 {
+            // Không có invoice nào "thuộc batch" đạt done/error — có thể skip hết → bỏ qua notify
+            continue;
+        }
+        let first_err = invs.iter().find(|i| i.status == "error");
+        let first_err_no = first_err.map(|i| i.invoice_no.as_str());
+        let first_err_msg = first_err.and_then(|i| i.error_message.as_deref());
+        match api.worker_notify_ecus_batch_done(
+            owner_id, success_count, failed_count, first_err_no, first_err_msg, total_ms,
+        ) {
+            Ok(_) => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                    message: format!(
+                        "📣 Notify owner={}: {} thành công, {} lỗi (batch {}ms)",
+                        owner_id, success_count, failed_count, total_ms) });
+            }
+            Err(e) => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: format!("[notify] API fail owner={}: {}", owner_id, e) });
+            }
+        }
+    }
 }

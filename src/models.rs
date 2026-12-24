@@ -509,6 +509,18 @@ pub enum WorkerMsg {
     ///  - role=Worker: sync_worker_state_once → update status local SQLite
     ///  - role=User + owner_id match: sync_user_state_once → update server_invoices
     BatchDoneSyncHint { owner_id: i64, batch_id: i64 },
+
+    /// Patch 37.63.42: WORKER hoàn tất 1 batch ECUS automation cho các invoice
+    /// của 1 owner → backend push WS "ecus_batch_done" → USER tool (chính chủ)
+    /// render popup "🏁 Hoàn tất tạo tờ khai" với stats + first_error.
+    EcusBatchDone {
+        owner_id: i64,
+        success_count: i32,
+        failed_count: i32,
+        first_error_invoice_no: Option<String>,
+        first_error_message: Option<String>,
+        total_ms: i64,
+    },
 }
 
 /// Patch 37.63 Phase B: notification realtime khi USER đang online.
