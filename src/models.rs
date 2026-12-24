@@ -479,7 +479,9 @@ pub enum WorkerMsg {
     /// Patch 37.63.8: Backend báo USER đã xóa invoice.
     /// WORKER tool → xóa khỏi local DB (sync).
     /// USER tool (chính chủ) → đã có sync_user_state_once refetch, nên chỉ log.
-    InvoiceDeleted { owner_id: i64, ids: Vec<i64> },
+    /// Patch 37.63.17: thêm invoice_nos (ưu tiên khi WORKER xóa local — match bằng
+    /// invoice_no vì backend ID ≠ local SQLite ID sau upsert_from_backend).
+    InvoiceDeleted { owner_id: i64, ids: Vec<i64>, invoice_nos: Vec<String> },
 }
 
 /// Patch 37.63 Phase B: notification realtime khi USER đang online.

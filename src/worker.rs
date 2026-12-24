@@ -220,27 +220,26 @@ fn run_loop(
             while let Ok(ev) = ws_rx.recv() {
                 tracing::debug!("WS event: {:?}", ev);
 
-                // ───── Patch 37.63 Phase B: filter cho USER role ─────
-                // Nếu tool đang login USER (user_id_handle set) và event có owner_id:
-                //  - owner_id = user_id  → emit UserNotificationLive cho UI
-                //  - owner_id khác       → skip (event của user khác)
-                //  - event không có owner_id → vẫn xử lý bình thường (ADMIN/WORKER)
+                // ───── Patch 37.63.17: filter OWNERSHIP CHỈ cho notification live ─────
+                // BUG trước đây: filter "continue" cả khi owner_id != mình → WORKER bỏ qua
+                // MỌI event của USER khác (new_upload, invoice_deleted…) → không sync được.
+                //
+                // Fix: filter CHỈ áp dụng cho việc emit `UserNotificationLive` (thông báo
+                // popup cho USER role). Các event system-wide (new_upload, invoice_deleted,
+                // ecus_progress) PHẢI đi tiếp cho handler chuyên biệt bên dưới xử lý,
+                // vì WORKER cần nhận mọi upload/delete của mọi user để sync state.
                 let current_user_id = *user_id_handle_ws.read().unwrap();
-                if let Some(uid) = current_user_id {
-                    // Check event-level owner_id hoặc invoices[].owner_id
+                let matched_owner_for_notif: Option<i64> = if let Some(uid) = current_user_id {
                     let evt_owner = ev.owner_id;
                     let item_owner = ev.invoices.as_ref().and_then(|invs| {
                         invs.iter().find_map(|i| i.owner_id)
                     });
-                    let matched_owner = evt_owner.filter(|&o| o == uid)
-                        .or_else(|| item_owner.filter(|&o| o == uid));
-                    if (evt_owner.is_some() || item_owner.is_some()) && matched_owner.is_none() {
-                        // Event có owner_id nhưng không phải của mình → skip phần emit live
-                        // (vẫn deliver cho hub phòng trường hợp khác dùng)
-                        hub.deliver(ev);
-                        continue;
-                    }
-                    if matched_owner.is_some() && ev.event == "job_done" {
+                    evt_owner.filter(|&o| o == uid)
+                        .or_else(|| item_owner.filter(|&o| o == uid))
+                } else { None };
+
+                if current_user_id.is_some() {
+                    if matched_owner_for_notif.is_some() && ev.event == "job_done" {
                         let succ = ev.succeeded.unwrap_or(0);
                         let err = ev.errored.unwrap_or(0);
                         let total = ev.total.unwrap_or(0);
@@ -268,12 +267,15 @@ fn run_loop(
                     }
                 }
 
-                // Patch 37.63.8: handle invoice_deleted event (USER xóa → WORKER sync local)
+                // Patch 37.63.8 → 37.63.17: handle invoice_deleted event (USER xóa → WORKER sync local)
                 if ev.event == "invoice_deleted" {
                     let owner_id = ev.owner_id.unwrap_or(0);
                     let ids = ev.invoice_ids.clone().unwrap_or_default();
-                    if !ids.is_empty() {
-                        let _ = msg_tx.send(WorkerMsg::InvoiceDeleted { owner_id, ids });
+                    let invoice_nos = ev.invoice_nos.clone().unwrap_or_default();
+                    if !ids.is_empty() || !invoice_nos.is_empty() {
+                        let _ = msg_tx.send(WorkerMsg::InvoiceDeleted {
+                            owner_id, ids, invoice_nos,
+                        });
                     }
                     hub.deliver(ev);
                     continue;

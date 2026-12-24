@@ -45,9 +45,13 @@ pub struct WsEvent {
     /// Patch 37.63.3: folder_name khi event = "new_upload"
     #[serde(default)]
     pub folder_name: Option<String>,
-    /// Patch 37.63.3: invoice_ids khi event = "new_upload"
+    /// Patch 37.63.3: invoice_ids khi event = "new_upload" hoặc "invoice_deleted"
     #[serde(default)]
     pub invoice_ids: Option<Vec<i64>>,
+    /// Patch 37.63.17: invoice_nos khi event = "invoice_deleted" — WORKER dùng để
+    /// match local SQLite (local ID ≠ backend ID sau upsert_from_backend).
+    #[serde(default)]
+    pub invoice_nos: Option<Vec<String>>,
     /// Patch 37.63.7: fields cho event = "ecus_progress"
     #[serde(default)]
     pub invoice_id: Option<i64>,

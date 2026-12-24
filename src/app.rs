@@ -263,6 +263,28 @@ impl JobSession {
     }
 }
 
+/// Patch 37.63.17: log pipeline INTERNAL (từ worker thread) không nên hiện cho USER role,
+/// vì USER không xử lý pipeline — backend tự làm. Lọc theo prefix emoji + từ khóa.
+fn is_internal_pipeline_log(msg: &str) -> bool {
+    // Các prefix emoji/từ khóa của log pipeline nội bộ
+    const INTERNAL_PREFIXES: &[&str] = &[
+        "🟡 Đánh dấu",      // pre_queue_selected
+        "🔀 Batch ",         // split flow parallel
+        "📦 Batch upload",   // batch_upload_phase
+        "⏳ Subscribe JOB",  // subscribe_batch
+        "📤 JOB ",           // batch submitted
+        "⏳ JOB ",            // Anthropic reading PDF…
+        "⏹ Scheduler",       // WORKER scheduler
+        "▶ Scheduler",       // WORKER scheduler
+        "🔧 RECOVERY",       // auto-recovery orphan
+        "Đã reset",         // reset message
+    ];
+    for p in INTERNAL_PREFIXES {
+        if msg.starts_with(p) { return true; }
+    }
+    false
+}
+
 impl ToKhaiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
@@ -1061,7 +1083,16 @@ impl ToKhaiApp {
         while let Ok(m) = self.worker.msg_rx.try_recv() {
             match m {
                 WorkerMsg::InvoiceChanged(_) | WorkerMsg::AllChanged => self.reload_rows(),
-                WorkerMsg::Log { level, message } => self.push_log(level, message),
+                WorkerMsg::Log { level, message } => {
+                    // Patch 37.63.17: filter log pipeline INTERNAL cho USER role — user
+                    // không quan tâm Queued / Subscribe JOB / Batch upload… vì backend
+                    // tự xử lý AI. Chỉ log những thứ user-facing (upload success / lỗi).
+                    if self.ui_role == UiRole::User && is_internal_pipeline_log(&message) {
+                        tracing::debug!("USER log (filtered): {}", message);
+                    } else {
+                        self.push_log(level, message);
+                    }
+                }
                 WorkerMsg::ActiveJobsChanged(jobs) => {
                     let was_running = self.worker_state == WorkerState::Running;
                     self.worker_state = if jobs.is_empty() {
@@ -1175,34 +1206,36 @@ impl ToKhaiApp {
                         xk, nk, warning_skipped
                     ));
                 }
-                WorkerMsg::InvoiceDeleted { owner_id, ids } => {
-                    // Patch 37.63.8: USER đã xóa → sync.
-                    //  - WORKER role: xóa khỏi local SQLite + reload rows_all + clear selection
-                    //  - USER role (chính chủ): sync_user_state_once đã handle qua event khác;
-                    //    nếu owner_id = mình, log để xác nhận; không cần refetch lại (đã có).
+                WorkerMsg::InvoiceDeleted { owner_id, ids, invoice_nos } => {
+                    // Patch 37.63.8 → 37.63.17: USER đã xóa → sync.
+                    //  - WORKER role: xóa local SQLite (ưu tiên match bằng invoice_no vì
+                    //    backend ID ≠ local ID sau upsert_from_backend), reload rows_all,
+                    //    clear selection.
+                    //  - USER role (chính chủ): log xác nhận; sync đã handle qua đường khác.
                     let is_me = self.auth.as_ref()
                         .map(|a| a.user.id == owner_id).unwrap_or(false);
                     if self.ui_role == UiRole::Worker {
-                        match self.db.delete_many(&ids) {
-                            Ok(n) => {
-                                self.push_log(LogLevel::Info, format!(
-                                    "🗑 Sync: USER#{} xóa {} invoice → local gỡ {}",
-                                    owner_id, ids.len(), n
-                                ));
-                                // Clear selection nếu có ID trùng
-                                for id in &ids {
-                                    self.selected_worker_force.remove(id);
-                                }
-                                self.reload_rows();
-                            }
-                            Err(e) => {
-                                self.push_log(LogLevel::Warn, format!(
-                                    "Local delete fail: {}", e));
-                            }
+                        let n_by_no = if !invoice_nos.is_empty() {
+                            self.db.delete_by_invoice_nos(&invoice_nos).unwrap_or(0)
+                        } else { 0 };
+                        let n_by_id = if !ids.is_empty() && n_by_no == 0 {
+                            // Fallback cũ: chỉ dùng id nếu backend không gửi invoice_nos.
+                            self.db.delete_many(&ids).unwrap_or(0)
+                        } else { 0 };
+                        let n = n_by_no + n_by_id;
+                        self.push_log(LogLevel::Info, format!(
+                            "🗑 Sync: USER#{} xóa {} invoice → local gỡ {}",
+                            owner_id,
+                            invoice_nos.len().max(ids.len()), n
+                        ));
+                        for id in &ids {
+                            self.selected_worker_force.remove(id);
                         }
+                        self.reload_rows();
                     } else if is_me {
                         self.push_log(LogLevel::Info, format!(
-                            "✓ Server xác nhận xóa {} invoice", ids.len()
+                            "✓ Server xác nhận xóa {} invoice",
+                            invoice_nos.len().max(ids.len())
                         ));
                     }
                 }
