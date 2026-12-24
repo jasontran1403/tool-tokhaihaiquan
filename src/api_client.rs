@@ -92,6 +92,9 @@ pub struct UserInvoiceRow {
     pub updated_at: Option<String>,
     pub processed_at: Option<String>,
     pub ma_loai_hinh: Option<String>,
+    // Patch 37.63.31: số tờ khai sau khi WORKER tạo xong (null nếu chưa).
+    #[serde(default)]
+    pub so_to_khai: Option<String>,
     // Patch 37.63.7: field runtime (không từ backend, update bởi WS)
     #[serde(default)]
     pub current_step: Option<String>,

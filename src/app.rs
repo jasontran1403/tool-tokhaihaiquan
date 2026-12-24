@@ -1243,7 +1243,7 @@ impl ToKhaiApp {
                 pdf_path: String::new(),
                 has_ai_data: s.has_ai_data,
                 cross_warning: None,
-                so_to_khai: None,
+                so_to_khai: s.so_to_khai.clone(),  // Patch 37.63.31
             }
         }).collect()
     }
@@ -1464,26 +1464,31 @@ impl ToKhaiApp {
                     }
                 }
                 WorkerMsg::UserInvoiceProgress { owner_id, invoice_id, invoice_no, step, pct, stage } => {
-                    // Patch 37.63.7: USER role nhận progress realtime từ WORKER
+                    // Patch 37.63.7 → 37.63.31: USER role nhận progress realtime từ WORKER
                     let is_me = self.auth.as_ref()
                         .map(|a| a.user.id == owner_id).unwrap_or(false);
                     if self.ui_role == UiRole::User && is_me {
-                        // Update server_invoices in-place: find by id → set current_step + pct
+                        let became_done = stage == "done";
                         if let Some(inv) = self.server_invoices.iter_mut()
                             .find(|i| i.id == invoice_id)
                         {
                             inv.current_step = Some(step.clone());
                             inv.progress_pct = Some(pct);
-                            // Update status nếu stage thay đổi
                             if !stage.is_empty() && inv.status != stage {
                                 inv.status = stage.clone();
                             }
                         }
-                        // Chỉ log 1 dòng mỗi vài step để không spam (log every 20%)
                         if pct == 0.0 || pct >= 100.0 || (pct as i32) % 20 == 0 {
                             self.push_log(LogLevel::Info, format!(
                                 "📡 #{} — {} ({:.0}%)", invoice_no, step, pct
                             ));
+                        }
+                        // Patch 37.63.31: khi WORKER báo DONE → force sync để chắc chắn
+                        // backend status chuyển + fetch lại ai_data/so_to_khai.
+                        if became_done {
+                            self.push_log(LogLevel::Success, format!(
+                                "✅ #{} — Tờ khai đã tạo xong", invoice_no));
+                            self.sync_user_state_once();
                         }
                     }
                 }
@@ -2779,10 +2784,13 @@ impl ToKhaiApp {
             (xk, nk)
         };
 
+        // Patch 37.63.31: Position top-right (cách top+right 50px) + always on top layer.
+        // User cần thấy progress popup khi ECUS5 là active window.
         egui::Window::new(title)
             .collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(if show_details { [720.0, 520.0] } else { [540.0, 320.0] })
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-50.0_f32, 50.0_f32))
+            .order(egui::Order::Foreground)
+            .fixed_size(if show_details { [560.0, 480.0] } else { [460.0, 300.0] })
             .show(ctx, |ui| {
                 ui.add_space(4.0);
 
