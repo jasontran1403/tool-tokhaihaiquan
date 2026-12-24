@@ -483,16 +483,22 @@ fn run_loop(
             //                    (JOB thật sẽ gắn sau khi API `/api/worker/pending` sẵn sàng)
             //
             // State hiện tại chỉ giữ trong closure qua static Mutex (đủ cho skeleton).
-            WorkerCmd::SchedulerStart => {
+            WorkerCmd::SchedulerStart { delay_min, start_min } => {
                 let mut st = SCHEDULER_STATE.lock();
                 st.active = true;
+                st.delay_min = delay_min;
+                st.start_min = start_min;
                 if !st.job_running {
-                    let next = app_next_half_hour_mark_unix();
+                    let next = app_next_tick_unix(delay_min, start_min);
                     st.next_scan_at_unix = next;
                     let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(
                         WorkerScheduler::Sleeping { next_scan_at_unix: next }));
+                    let dt = chrono::DateTime::from_timestamp(next, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+                        .unwrap_or_default();
                     let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
-                        message: format!("▶ Scheduler WORKER ARMED — scan tiếp theo lúc Unix {}", next) });
+                        message: format!("▶ Scheduler bắt đầu — quét mỗi {} phút, lần tới lúc {}",
+                            delay_min, dt) });
                 }
             }
             WorkerCmd::SchedulerStop => {
@@ -664,12 +670,12 @@ fn run_loop(
 // ───── Patch 37.63: Scheduler state (static) ─────
 
 struct SchedulerState {
-    /// True khi user đã bấm Start và CHƯA Stop.
     active: bool,
-    /// True khi JOB (scan + AI + ECUS) đang chạy — không nhận JOB mới.
     job_running: bool,
-    /// Unix timestamp của mốc 30 phút tiếp theo sẽ scan.
     next_scan_at_unix: i64,
+    /// Patch 37.63.35: cấu hình do user set khi bấm Bắt đầu (popup).
+    delay_min: u32,   // 5..=120
+    start_min: u32,   // 0..=59
 }
 
 static SCHEDULER_STATE: parking_lot::Mutex<SchedulerState> =
@@ -677,6 +683,8 @@ static SCHEDULER_STATE: parking_lot::Mutex<SchedulerState> =
         active: false,
         job_running: false,
         next_scan_at_unix: 0,
+        delay_min: 30,
+        start_min: 0,
     });
 
 /// Gọi khi JOB (scan + AI + ECUS) đã xong — quay lại Sleeping tới mốc 30 phút kế tiếp.
@@ -689,7 +697,7 @@ fn finish_scheduler_job(msg_tx: &Sender<WorkerMsg>) {
             let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(WorkerScheduler::Idle));
             return;
         }
-        let next = app_next_half_hour_mark_unix();
+        let next = app_next_tick_unix(st.delay_min, st.start_min);
         st.next_scan_at_unix = next;
         st.active
     };
@@ -700,8 +708,38 @@ fn finish_scheduler_job(msg_tx: &Sender<WorkerMsg>) {
     }
 }
 
-/// Mốc 30 phút tiếp theo (tròn phút) — giống logic trong app.rs nhưng copy để tránh
-/// phụ thuộc chéo worker → app.
+/// Patch 37.63.35: Mốc tiếp theo dựa trên delay_min + start_min do user set.
+/// Ví dụ delay=15, start=59 → mốc kế tiếp = phút 59 (nếu chưa qua), hoặc 14, 29, 44...
+/// Ví dụ delay=10, start=0 (bây giờ 14:52) → mốc kế = 15:00.
+/// Logic: tìm phút t > now_minute (hoặc sang giờ sau) thỏa (t - start_min) % delay_min == 0.
+fn app_next_tick_unix(delay_min: u32, start_min: u32) -> i64 {
+    use chrono::{Timelike, Datelike, TimeZone};
+    let now = chrono::Local::now();
+    let delay = delay_min.max(1) as i64;
+    let start = (start_min as i64) % 60;
+    // Thời điểm bắt đầu của giờ hiện tại
+    let hour_base = chrono::Local
+        .with_ymd_and_hms(now.year(), now.month(), now.day(), now.hour(), 0, 0)
+        .single().unwrap_or(now);
+    // Tìm mốc >= now + 1 phút (ít nhất 1 phút sau)
+    let min_from_now = (now.minute() as i64) + 1;
+    // Mốc tính từ hour_base theo công thức start + k*delay (có thể vượt 60 → sang giờ sau)
+    let mut k: i64 = 0;
+    loop {
+        let candidate_offset = start + k * delay;
+        if candidate_offset >= min_from_now {
+            let next_ts = hour_base.timestamp() + candidate_offset * 60;
+            return next_ts;
+        }
+        k += 1;
+        if candidate_offset > 24 * 60 { break; } // safety
+    }
+    // Fallback: 30 phút sau
+    now.timestamp() + 30 * 60
+}
+
+/// Legacy: giữ cho backward compat (còn được gọi ở vài chỗ cũ).
+#[allow(dead_code)]
 fn app_next_half_hour_mark_unix() -> i64 {
     use chrono::{Timelike, Datelike, TimeZone};
     let now = chrono::Local::now();

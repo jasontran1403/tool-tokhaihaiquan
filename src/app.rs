@@ -136,6 +136,10 @@ pub struct ToKhaiApp {
     /// Instant lần cuối sync_worker_state_once chạy (dùng để poll mỗi 30s).
     pub last_worker_sync_at: Option<std::time::Instant>,
 
+    // ─── Patch 37.63.35: popup cấu hình Scheduler khi bấm Bắt đầu ───
+    /// Dialog setup: (delay_min_str, start_min_str, error_msg). None = chưa mở.
+    pub scheduler_setup_dialog: Option<(String, String, Option<String>)>,
+
     // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
     /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
     /// để kéo tool WORKER ra foreground (ECUS5 window đang active).
@@ -397,6 +401,7 @@ impl ToKhaiApp {
             ai_data_dialog: None,
             ai_data_rx: None,
             pending_focus_request: false,
+            scheduler_setup_dialog: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -626,12 +631,24 @@ impl ToKhaiApp {
     /// Patch 37.63: Filter + Search bar (shared giữa USER & WORKER)
     /// Patch 37.63.33: input có fixed height 30px khớp với các nút bên cạnh.
     pub fn ui_filter_search(&mut self, ui: &mut egui::Ui) {
-        ui.add_sized(
-            [220.0_f32, 30.0_f32],
-            egui::TextEdit::singleline(&mut self.search_query)
-                .hint_text("🔍 Tìm invoice / folder...")
-                .vertical_align(egui::Align::Center),
-        );
+        // Patch 37.63.35: dùng egui::Frame wrap TextEdit để control bg + border + padding
+        // thủ công → placeholder text CHẮC CHẮN căn giữa dọc (trước đây .vertical_align
+        // không đủ vì TextEdit tự add padding 4px không đối xứng với desired_rows=1).
+        egui::Frame::none()
+            .fill(ui.style().visuals.extreme_bg_color)
+            .stroke(ui.style().visuals.widgets.inactive.bg_stroke)
+            .rounding(4.0_f32)
+            .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+            .show(ui, |ui| {
+                ui.set_min_size(egui::vec2(204.0_f32, 18.0_f32));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .hint_text("🔍 Tìm invoice / folder...")
+                        .desired_width(204.0_f32)
+                        .frame(false)
+                        .vertical_align(egui::Align::Center),
+                );
+            });
         ui.separator();
         let active_count = self.filter_flow.is_some() as usize
                          + self.filter_status.is_some() as usize;
@@ -742,13 +759,19 @@ impl ToKhaiApp {
         });
     }
 
-    /// Patch 37.63: user click Start trên panel WORKER scheduler.
+    /// Patch 37.63 → 37.63.35: user click Bắt đầu → mở popup cấu hình delay + start_min.
     pub fn action_scheduler_start(&mut self) {
-        let _ = self.worker.cmd_tx.send(WorkerCmd::SchedulerStart);
-        // Local echo: chuyển state ngay (worker sẽ confirm qua SchedulerStateChanged)
-        let next = next_half_hour_mark_unix();
-        self.scheduler_state = WorkerScheduler::Sleeping { next_scan_at_unix: next };
-        self.push_log(LogLevel::Success, "▶ Scheduler WORKER: START");
+        self.scheduler_setup_dialog = Some(("30".to_string(), "0".to_string(), None));
+    }
+
+    /// Patch 37.63.35: popup confirm → validate + gửi command với params.
+    pub fn action_scheduler_start_confirmed(&mut self, delay_min: u32, start_min: u32) {
+        let _ = self.worker.cmd_tx.send(WorkerCmd::SchedulerStart { delay_min, start_min });
+        self.scheduler_setup_dialog = None;
+        self.push_log(LogLevel::Success, format!(
+            "▶ Scheduler bắt đầu — quét mỗi {} phút, mốc phút {}",
+            delay_min, start_min
+        ));
     }
 
     /// Patch 37.63.6: USER user bấm nút Xóa → open confirm popup.
@@ -1507,10 +1530,20 @@ impl ToKhaiApp {
                         }
                         self.reload_rows();
                     } else if is_me {
-                        self.push_log(LogLevel::Info, format!(
-                            "✓ Server xác nhận xóa {} invoice",
-                            invoice_nos.len().max(ids.len())
-                        ));
+                        // Patch 37.63.35: USER nhận invoice_deleted của chính mình
+                        // (ví dụ WORKER bấm Reset) → PHẢI xóa local SQLite + reload UI,
+                        // không chỉ log. Trước đây chỉ log → UI USER vẫn hiển thị.
+                        if !invoice_nos.is_empty() {
+                            let n = self.db.delete_by_invoice_nos(&invoice_nos).unwrap_or(0);
+                            // Xóa server_invoices cache (UI render từ merge)
+                            self.server_invoices.retain(|s| !invoice_nos.contains(&s.invoice_no));
+                            self.selected_user_delete.clear();
+                            self.reload_rows();
+                            self.push_log(LogLevel::Info, format!(
+                                "🗑 Server đã xóa {} invoice (local gỡ {})",
+                                invoice_nos.len(), n
+                            ));
+                        }
                     }
                 }
                 WorkerMsg::UserInvoiceProgress { owner_id, invoice_id, invoice_no, step, pct, stage } => {
@@ -2320,12 +2353,22 @@ impl ToKhaiApp {
             )).color(Color32::GRAY));
 
             // Search
+            // Patch 37.63.35: Frame wrap để placeholder căn giữa (giống ui_filter_search).
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .desired_width(180.0)
-                        .hint_text("🔍 Tìm invoice / folder..."),
-                );
+                egui::Frame::none()
+                    .fill(ui.style().visuals.extreme_bg_color)
+                    .stroke(ui.style().visuals.widgets.inactive.bg_stroke)
+                    .rounding(4.0_f32)
+                    .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .desired_width(180.0_f32)
+                                .frame(false)
+                                .hint_text("🔍 Tìm invoice / folder...")
+                                .vertical_align(egui::Align::Center),
+                        );
+                    });
                 ui.separator();
                 // Patch 37.42: Filter menu với 2 sub-menu (Loại + Trạng thái)
                 let active_count = self.filter_flow.is_some() as usize
@@ -3995,9 +4038,22 @@ impl ToKhaiApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Log").strong());
             ui.separator();
-            ui.add_sized([220.0_f32, 26.0_f32],
-                egui::TextEdit::singleline(&mut self.log_filter).hint_text("Lọc...")
-                    .vertical_align(egui::Align::Center));
+            // Patch 37.63.35: Frame wrap để hint_text "Lọc..." căn giữa đúng (trước
+            // đây add_sized + vertical_align không đủ).
+            egui::Frame::none()
+                .fill(ui.style().visuals.extreme_bg_color)
+                .stroke(ui.style().visuals.widgets.inactive.bg_stroke)
+                .rounding(4.0_f32)
+                .inner_margin(egui::Margin::symmetric(8.0_f32, 5.0_f32))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.log_filter)
+                            .desired_width(200.0_f32)
+                            .frame(false)
+                            .hint_text("Lọc log...")
+                            .vertical_align(egui::Align::Center),
+                    );
+                });
             ui.checkbox(&mut self.log_concise, "Gọn");
             if ui.add(egui::Button::new(RichText::new("📋 Copy tất cả").size(12.5))
                     .min_size(btn_size).rounding(4.0_f32)).clicked()

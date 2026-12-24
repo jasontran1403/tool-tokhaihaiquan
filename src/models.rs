@@ -420,8 +420,10 @@ pub enum WorkerCmd {
     Process(Vec<i64>, bool, bool, EcusStartStep),
     StopAll,
     Delete(Vec<i64>),
-    /// Patch 37.63: bật chế độ scheduler WORKER (30 phút quét 1 lần).
-    SchedulerStart,
+    /// Patch 37.63 → 37.63.35: bật scheduler WORKER với cấu hình delay + mốc phút bắt đầu.
+    ///   - delay_min: cứ bao nhiêu phút quét 1 lần (5..=120)
+    ///   - start_min: mốc phút trong giờ bắt đầu (0..=59)
+    SchedulerStart { delay_min: u32, start_min: u32 },
     /// Patch 37.63: tắt scheduler WORKER (quay lại Idle).
     SchedulerStop,
     /// Patch 37.63: tick ngay bây giờ — UI gửi mỗi vài giây khi state = Sleeping.

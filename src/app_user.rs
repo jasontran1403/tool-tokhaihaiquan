@@ -62,16 +62,8 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
             render_user_toolbar(app, ui);
         });
 
-    egui::TopBottomPanel::bottom("user_status")
-        .frame(egui::Frame::default()
-            .inner_margin(egui::Margin { left: SIDE_PAD, right: SIDE_PAD,
-                                         top: 6.0_f32, bottom: 10.0_f32 })
-            .fill(ctx.style().visuals.panel_fill))
-        .exact_height(44.0_f32)
-        .show(ctx, |ui| {
-            apply_uniform_style(ui);
-            render_user_status_bar(app, ui);
-        });
+    // Patch 37.63.35: BỎ bottom status bar USER
+    // ("📊 Tổng / ✅ / ⚠ / ❌ / ⏳") — rối, user ko quan tâm số tổng.
 
     egui::TopBottomPanel::bottom("user_log")
         .frame(padded_frame(ctx))
@@ -307,26 +299,8 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             }
         });
 
-        // Bell notification
-        let unread = app.pending_notifications.as_ref().map(|v| v.len()).unwrap_or(0);
-        let bell_label = if unread > 0 { format!("🔔 {}", unread) } else { "🔔".to_string() };
-        let bell_color = if unread > 0 {
-            Color32::from_rgb(230, 170, 50)
-        } else {
-            Color32::GRAY
-        };
-        if ui.add(egui::Button::new(RichText::new(bell_label).size(14.0).color(bell_color).strong())
-                .min_size(egui::vec2(60.0_f32, BTN_HEIGHT)))
-            .on_hover_text(if unread > 0 {
-                format!("{} thông báo chưa đọc", unread)
-            } else {
-                "Không có thông báo mới".to_string()
-            })
-            .clicked()
-        {
-            if unread > 0 { app.notification_popup_open = true; }
-            else { app.sync_user_state_once(); }
-        }
+        // Patch 37.63.35: BỎ icon chuông 🔔. Notification popup vẫn tự mở sau login
+        // nếu có items, nhưng không có nút toolbar nữa (user feedback: thừa).
 
         // ── RIGHT (reverse): Logout + User + Theme + Search + Filter ──
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -372,27 +346,7 @@ fn render_theme_toggles(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         .on_hover_text("Theo hệ thống").clicked() { app.set_theme_public(&ctx, ThemeMode::System); }
 }
 
-/// Patch 37.63.11: Status bar đúng cho USER — dùng display_rows (server) + button About.
-fn render_user_status_bar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        let total = app.rows_all_len();
-        let (done, warning, error, pending) = app.rows_summary();
-        ui.label(RichText::new(format!(
-            "📊 Tổng {}   ✅ {}   ⚠ {}   ❌ {}   ⏳ {}",
-            total, done, warning, error, pending
-        )).size(12.5).color(Color32::from_rgb(160, 175, 200)));
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(egui::Button::new(RichText::new("ℹ About / Phím tắt").size(11.5))
-                    .min_size(egui::vec2(130.0_f32, BTN_HEIGHT - 4.0_f32))
-                    .rounding(4.0))
-                .on_hover_text("Thông tin + phím tắt").clicked()
-            {
-                app.open_about_public();
-            }
-        });
-    });
-}
+// Patch 37.63.35: BỎ render_user_status_bar — status bar đã bị gỡ khỏi UI.
 
 /// Table KHÔNG CÓ 2 cột checkbox, KHÔNG CÓ nút xử lý.
 /// Thêm cột cuối "Đối chiếu" — mỗi row có nút 🔍.

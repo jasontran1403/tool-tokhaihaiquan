@@ -108,6 +108,122 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     app.ui_ecus_version_unsupported_popup(ctx);
     app.ui_view_data(ctx);
     app.ui_toast(ctx);
+    // Patch 37.63.35: popup cấu hình scheduler Bắt đầu.
+    ui_scheduler_setup_dialog(app, ctx);
+}
+
+/// Patch 37.63.35: popup cấu hình scheduler Bắt đầu — 2 input (delay, start_min).
+fn ui_scheduler_setup_dialog(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    // Avoid holding mutable borrow of app across UI closure
+    let is_open = app.scheduler_setup_dialog.is_some();
+    if !is_open { return; }
+
+    let mut open_flag = true;
+    let mut confirm: Option<(u32, u32)> = None;
+    let mut cancel = false;
+
+    // Clone current input values
+    let (mut delay_str, mut start_str, mut err_opt) = app.scheduler_setup_dialog
+        .clone()
+        .unwrap_or((String::from("30"), String::from("0"), None));
+
+    egui::Window::new("▶ Cấu hình Scheduler")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0_f32, 0.0_f32])
+        .open(&mut open_flag)
+        .show(ctx, |ui| {
+            apply_uniform_style_w(ui);
+            ui.set_min_width(380.0_f32);
+            ui.add_space(6.0_f32);
+            ui.label(RichText::new("Thiết lập chu kỳ quét tự động").size(14.5).strong());
+            ui.add_space(4.0_f32);
+            ui.label(RichText::new(
+                "Scheduler sẽ quét hồ sơ 'Chờ tạo tờ khai' theo chu kỳ bên dưới, \
+                 chạy AI + ECUS tự động, sau đó chờ mốc kế tiếp."
+            ).size(12.0).color(Color32::from_rgb(140, 150, 170)));
+            ui.add_space(12.0_f32);
+
+            egui::Grid::new("scheduler_setup_grid")
+                .num_columns(2)
+                .spacing([14.0_f32, 10.0_f32])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Chu kỳ quét (phút)").size(13.0).strong());
+                    ui.add(egui::TextEdit::singleline(&mut delay_str)
+                        .desired_width(100.0_f32)
+                        .vertical_align(egui::Align::Center)
+                        .hint_text("5-120"));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Mốc phút bắt đầu").size(13.0).strong());
+                    ui.add(egui::TextEdit::singleline(&mut start_str)
+                        .desired_width(100.0_f32)
+                        .vertical_align(egui::Align::Center)
+                        .hint_text("0-59"));
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0_f32);
+            ui.label(RichText::new(
+                "VD: chu kỳ 30 + mốc 0 → quét lúc :00 và :30 mỗi giờ.\n\
+                 VD: chu kỳ 15 + mốc 5 → quét lúc :05, :20, :35, :50."
+            ).size(11.5).color(Color32::from_rgb(130, 140, 160)).italics());
+
+            if let Some(ref err) = err_opt {
+                ui.add_space(6.0_f32);
+                ui.label(RichText::new(format!("⚠ {}", err))
+                    .size(12.5).color(Color32::from_rgb(230, 100, 100)));
+            }
+
+            ui.add_space(12.0_f32);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(
+                        RichText::new("Hủy").size(13.5).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(90, 95, 110))
+                        .min_size(egui::vec2(90.0_f32, 32.0_f32))
+                        .rounding(6.0_f32))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked() { cancel = true; }
+
+                ui.add_space(6.0_f32);
+
+                if ui.add(egui::Button::new(
+                        RichText::new("▶ Bắt đầu").size(13.5).color(Color32::WHITE).strong())
+                        .fill(Color32::from_rgb(34, 139, 94))
+                        .min_size(egui::vec2(120.0_f32, 32.0_f32))
+                        .rounding(6.0_f32))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    match (delay_str.trim().parse::<u32>(), start_str.trim().parse::<u32>()) {
+                        (Ok(d), Ok(s)) if (5..=120).contains(&d) && s < 60 => {
+                            confirm = Some((d, s));
+                        }
+                        (Err(_), _) | (_, Err(_)) => {
+                            err_opt = Some("Giá trị phải là số nguyên".to_string());
+                        }
+                        (Ok(d), _) if !(5..=120).contains(&d) => {
+                            err_opt = Some("Chu kỳ phải trong khoảng 5-120 phút".to_string());
+                        }
+                        (_, Ok(s)) if s >= 60 => {
+                            err_opt = Some("Mốc phút phải trong khoảng 0-59".to_string());
+                        }
+                        _ => { err_opt = Some("Giá trị không hợp lệ".to_string()); }
+                    }
+                }
+            });
+            ui.add_space(4.0_f32);
+        });
+
+    // Apply changes back
+    if let Some((d, s)) = confirm {
+        app.action_scheduler_start_confirmed(d, s);
+    } else if cancel || !open_flag {
+        app.scheduler_setup_dialog = None;
+    } else {
+        // Update input state (user typing)
+        app.scheduler_setup_dialog = Some((delay_str, start_str, err_opt));
+    }
 }
 
 /// Patch 37.63.11: Toolbar WORKER — Logout + User + Theme + Filter + Search
@@ -325,23 +441,30 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                                 }
                             });
                             ui.add_space(4.0);
-                            if ui.add(egui::Button::new(RichText::new("▶ Start Auto").size(16.0)
-                                    .color(Color32::WHITE).strong())
-                                    .fill(Color32::from_rgb(70, 170, 95))
-                                    .rounding(6.0))
-                                .on_hover_text("Bắt đầu quét hồ sơ 30 phút/lần")
+                            // Patch 37.63.35: toggle Start/Stop. Khi Idle → "Bắt đầu" (xanh).
+                            if ui.add(egui::Button::new(
+                                    RichText::new("▶ Bắt đầu").size(15.0)
+                                        .color(Color32::WHITE).strong())
+                                    .fill(Color32::from_rgb(34, 139, 94))
+                                    .min_size(egui::vec2(120.0_f32, 32.0_f32))
+                                    .rounding(6.0_f32))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Bật chế độ quét tự động — cấu hình delay")
                                 .clicked()
                             {
-                                // Clear selection khi vào chế độ auto (tránh force conflict)
                                 app.selected_worker_force.clear();
                                 app.action_scheduler_start();
                             }
                         }
                         WorkerScheduler::Running | WorkerScheduler::Sleeping { .. } => {
-                            if ui.add(egui::Button::new(RichText::new("⏹ Stop").size(16.0)
-                                    .color(Color32::WHITE).strong())
+                            // Patch 37.63.35: khi đang chạy → nút ĐỎ "Dừng".
+                            if ui.add(egui::Button::new(
+                                    RichText::new("⏸ Dừng").size(15.0)
+                                        .color(Color32::WHITE).strong())
                                     .fill(Color32::from_rgb(220, 90, 90))
-                                    .rounding(6.0))
+                                    .min_size(egui::vec2(120.0_f32, 32.0_f32))
+                                    .rounding(6.0_f32))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Dừng scheduler. Job đang chạy sẽ chạy nốt rồi dừng.")
                                 .clicked()
                             {
@@ -363,6 +486,13 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
     let scheduler_idle = app.scheduler_state == WorkerScheduler::Idle;
+
+    // Patch 37.63.35: khi KHÔNG có hồ sơ → render empty state chiếm TOÀN BỘ
+    // vùng còn lại của CentralPanel (bg + text center), thay vì 1 dòng nhỏ ở góc.
+    if filtered.is_empty() {
+        render_worker_empty_state(ui, is_dark);
+        return;
+    }
 
     // Patch 37.63.11: BỎ summary line "Tổng: ... Done: ..." (đã có ở footer status bar)
     // Chỉ hiện hint khi scheduler đang chạy
@@ -514,14 +644,54 @@ fn render_worker_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                     });
                 });
             }
-            if filtered.is_empty() {
-                body.row(40.0, |mut tr| {
-                    tr.col(|ui| {
-                        ui.label(RichText::new(
-                            "Chưa có hồ sơ nào trong hệ thống. Khi USER upload, sẽ hiện ở đây."
-                        ).color(Color32::GRAY).italics());
-                    });
-                });
-            }
+            // Patch 37.63.35: empty state đã handle trước khi dựng table (return sớm).
+        });
+}
+
+/// Patch 37.63.35: empty state WORKER — full-width placeholder với bg + icon + 2 dòng.
+fn render_worker_empty_state(ui: &mut egui::Ui, is_dark: bool) {
+    let avail = ui.available_size();
+    let bg = if is_dark {
+        Color32::from_rgb(22, 30, 42)
+    } else {
+        Color32::from_rgb(241, 245, 249)
+    };
+    let border = if is_dark {
+        Color32::from_rgb(45, 55, 75)
+    } else {
+        Color32::from_rgb(203, 213, 225)
+    };
+    let fg_title = if is_dark {
+        Color32::from_rgb(180, 190, 210)
+    } else {
+        Color32::from_rgb(71, 85, 105)
+    };
+    let fg_sub = if is_dark {
+        Color32::from_rgb(130, 140, 160)
+    } else {
+        Color32::from_rgb(100, 116, 139)
+    };
+
+    egui::Frame::none()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(10.0_f32)
+        .inner_margin(egui::Margin::symmetric(24.0_f32, 32.0_f32))
+        .show(ui, |ui| {
+            ui.set_min_size(avail);
+            ui.vertical_centered(|ui| {
+                ui.add_space((avail.y / 2.0 - 70.0).max(20.0));
+                ui.label(RichText::new("📥").size(48.0));
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("Chưa có hồ sơ nào trong hệ thống")
+                        .size(16.0).strong().color(fg_title)
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Hồ sơ sẽ hiện ở đây khi USER upload lên server.")
+                        .size(13.0).color(fg_sub).italics()
+                );
+            });
         });
 }
