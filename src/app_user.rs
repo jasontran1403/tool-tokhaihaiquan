@@ -15,7 +15,7 @@
 //! Module này KHÔNG đụng vào state của `ToKhaiApp` ngoài field public cần đọc.
 //! Toàn bộ dispatch nằm trong `app.rs::update()`.
 
-use crate::app::ToKhaiApp;
+use crate::app::{AiDataState, ToKhaiApp};
 use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -103,6 +103,76 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     render_delete_confirm_popup(app, ctx);
     // Patch 37.63.15: Popup lớn khi xóa bị chặn vì invoice đang xử lý
     render_processing_blocked_popup(app, ctx);
+    // Patch 37.63.19: Dialog JSON AI data (click folder badge)
+    render_ai_data_dialog(app, ctx);
+}
+
+/// Patch 37.63.19: Modal hiển thị JSON AI data đã trích xuất cho 1 invoice.
+/// Fetch ngầm qua thread (open_ai_data_dialog), kết quả vào state sau 1-2s.
+fn render_ai_data_dialog(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    let Some(dlg) = app.ai_data_dialog.clone() else { return; };
+    let mut dismiss = false;
+    let mut copy_json: Option<String> = None;
+    egui::Window::new(format!("📋 Dữ liệu AI — {}", dlg.folder_name))
+        .collapsible(false).resizable(true)
+        .default_width(760.0_f32).default_height(560.0_f32)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        .show(ctx, |ui| {
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Số invoice:").size(12.5));
+                ui.label(RichText::new(&dlg.invoice_no).monospace().strong().size(13.0));
+                let avail = ui.available_width();
+                ui.add_space((avail - 160.0_f32).max(0.0));
+                if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(12.5))
+                        .rounding(4.0_f32)).clicked() { dismiss = true; }
+            });
+            ui.separator();
+            match &dlg.state {
+                AiDataState::Loading => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0_f32);
+                        ui.spinner();
+                        ui.add_space(8.0_f32);
+                        ui.label(RichText::new("Đang tải dữ liệu từ server...").weak());
+                    });
+                }
+                AiDataState::Failed(e) => {
+                    ui.add_space(20.0_f32);
+                    ui.label(RichText::new(format!("❌ Lỗi: {}", e))
+                        .color(Color32::from_rgb(220, 90, 90)));
+                }
+                AiDataState::Loaded(v) => {
+                    let pretty = serde_json::to_string_pretty(v)
+                        .unwrap_or_else(|_| "<không parse được>".to_string());
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("📋 Copy JSON").size(12.5))
+                                .rounding(4.0_f32)).clicked() {
+                            copy_json = Some(pretty.clone());
+                        }
+                        ui.label(RichText::new(format!("{} ký tự", pretty.len())).weak().size(12.0));
+                    });
+                    ui.add_space(4.0_f32);
+                    egui::ScrollArea::both()
+                        .max_height(420.0_f32).auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut pretty.as_str())
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(24));
+                        });
+                }
+            }
+            ui.add_space(4.0_f32);
+        });
+    if let Some(s) = copy_json {
+        ctx.copy_text(s);
+        app.flash("Đã copy JSON vào clipboard", Color32::from_rgb(90, 180, 110));
+    }
+    if dismiss {
+        app.ai_data_dialog = None;
+        app.ai_data_rx = None;
+    }
 }
 
 /// Patch 37.63.15: Popup lớn (modal center) hiện khi delete bị backend chặn vì invoice
@@ -411,7 +481,26 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                             .color(color).size(12.0).strong());
                     });
                     tr.col(|ui| {
-                        ui.label(&row.folder_name).on_hover_text(&row.pdf_path);
+                        // Patch 37.63.19: nếu AI đã trích xuất xong (has_ai_data=true) →
+                        // render folder dưới dạng BADGE clickable (xanh lá) → click mở
+                        // dialog xem JSON. Nếu chưa → label text thường.
+                        if row.has_ai_data {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("📋 {}", &row.folder_name))
+                                    .color(if is_dark { Color32::from_rgb(140, 220, 150) }
+                                           else { Color32::from_rgb(40, 110, 50) })
+                                    .size(12.5).strong())
+                                .fill(if is_dark { Color32::from_rgb(28, 55, 32) }
+                                      else { Color32::from_rgb(220, 240, 220) })
+                                .rounding(4.0_f32);
+                            let r = ui.add(btn).on_hover_text(
+                                format!("Click để xem JSON đã trích xuất\n{}", &row.pdf_path));
+                            if r.clicked() {
+                                app.open_ai_data_dialog(&row.invoice_no, &row.folder_name);
+                            }
+                        } else {
+                            ui.label(&row.folder_name).on_hover_text(&row.pdf_path);
+                        }
                     });
                     tr.col(|ui| { render_status_cell(ui, row, is_dark); });
                     tr.col(|ui| {

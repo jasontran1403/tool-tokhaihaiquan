@@ -490,6 +490,11 @@ pub enum WorkerMsg {
     /// Patch 37.63.17: thêm invoice_nos (ưu tiên khi WORKER xóa local — match bằng
     /// invoice_no vì backend ID ≠ local SQLite ID sau upsert_from_backend).
     InvoiceDeleted { owner_id: i64, ids: Vec<i64>, invoice_nos: Vec<String> },
+
+    /// Patch 37.63.19: AI batch xong (backend WS job_done) → hint cho app sync lại.
+    ///  - role=Worker: sync_worker_state_once → update status local SQLite
+    ///  - role=User + owner_id match: sync_user_state_once → update server_invoices
+    BatchDoneSyncHint { owner_id: i64, batch_id: i64 },
 }
 
 /// Patch 37.63 Phase B: notification realtime khi USER đang online.

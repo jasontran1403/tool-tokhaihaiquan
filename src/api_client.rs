@@ -574,6 +574,19 @@ impl ApiClient {
         Ok(api.data.unwrap_or_default())
     }
 
+    /// Patch 37.63.19: USER fetch AI data JSON của 1 invoice. Click badge folder (khi
+    /// AI xong) → mở modal hiển thị dữ liệu trích xuất.
+    pub fn get_my_invoice_ai_data(&self, invoice_no: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/api/user/invoice/{}/ai-data", self.base_url, invoice_no);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or(serde_json::Value::Null))
+    }
+
     /// Patch 37.63.18: WORKER gọi backend KÍCH HOẠT AI batch cho các invoice đã upload.
     /// Backend sẽ tạo batch gộp theo flow + submitAsync. WORKER không cần upload file
     /// (file đã trên backend storage từ lúc USER upload).

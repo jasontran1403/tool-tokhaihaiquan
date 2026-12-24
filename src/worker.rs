@@ -325,6 +325,17 @@ fn run_loop(
                     continue;
                 }
 
+                // Patch 37.63.19: khi batch AI xong (job_done) → gửi hint cho app
+                // để trigger sync_worker_state_once / sync_user_state_once. Trước đây
+                // Phase 18 WORKER không subscribe batch (vì không chạy pipeline), nên
+                // không biết khi nào AI xong. USER tool cũng cần refresh row sau AI
+                // (status chuyển ready, has_ai_data=true).
+                if ev.event == "job_done" {
+                    let owner_id = ev.owner_id.unwrap_or(0);
+                    let batch_id = ev.batch_id.unwrap_or(0);
+                    let _ = msg_tx.send(WorkerMsg::BatchDoneSyncHint { owner_id, batch_id });
+                }
+
                 match ev.event.as_str() {
                     "job_progress" | "job_done" => {}
                     _ => {

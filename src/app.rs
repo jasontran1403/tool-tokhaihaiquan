@@ -135,6 +135,28 @@ pub struct ToKhaiApp {
     // ─── Patch 37.63.15: WORKER periodic poll ───
     /// Instant lần cuối sync_worker_state_once chạy (dùng để poll mỗi 30s).
     pub last_worker_sync_at: Option<std::time::Instant>,
+
+    // ─── Patch 37.63.19: USER AI data JSON viewer dialog ───
+    /// Dialog xem JSON AI data (click vào folder badge khi has_ai_data=true).
+    /// (invoice_no, data đã fetch | None = đang loading | Some(Err) = lỗi)
+    pub ai_data_dialog: Option<AiDataDialog>,
+    /// Sender callback từ thread fetch về UI (invoice_no, Result<Value>)
+    pub ai_data_rx: Option<std::sync::mpsc::Receiver<(String, Result<serde_json::Value, String>)>>,
+}
+
+/// Patch 37.63.19: state của dialog xem JSON AI data.
+#[derive(Debug, Clone)]
+pub struct AiDataDialog {
+    pub invoice_no: String,
+    pub folder_name: String,
+    pub state: AiDataState,
+}
+
+#[derive(Debug, Clone)]
+pub enum AiDataState {
+    Loading,
+    Loaded(serde_json::Value),
+    Failed(String),
 }
 
 /// Patch 37.63: state modal Đối chiếu.
@@ -362,6 +384,8 @@ impl ToKhaiApp {
             pending_user_auto_upload: None,
             processing_blocked_popup: None,
             last_worker_sync_at: None,
+            ai_data_dialog: None,
+            ai_data_rx: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -513,7 +537,7 @@ impl ToKhaiApp {
         }
     }
 
-    fn flash(&mut self, msg: impl Into<String>, color: Color32) {
+    pub fn flash(&mut self, msg: impl Into<String>, color: Color32) {
         self.toast = Some((std::time::Instant::now(), msg.into(), color));
     }
 
@@ -646,6 +670,44 @@ impl ToKhaiApp {
                 }
             }
         });
+    }
+
+    /// Patch 37.63.19: USER click badge folder → mở dialog JSON AI data.
+    /// Spawn thread fetch ngầm (không block UI), kết quả gửi qua mpsc channel.
+    pub fn open_ai_data_dialog(&mut self, invoice_no: &str, folder_name: &str) {
+        let Some(auth) = self.auth.clone() else { return; };
+        self.ai_data_dialog = Some(AiDataDialog {
+            invoice_no: invoice_no.to_string(),
+            folder_name: folder_name.to_string(),
+            state: AiDataState::Loading,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.ai_data_rx = Some(rx);
+        let inv_no = invoice_no.to_string();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<serde_json::Value, String> {
+                let api = crate::api_client::ApiClient::new()
+                    .map_err(|e| format!("API init: {}", e))?;
+                api.set_token(Some(auth.token.clone()));
+                api.get_my_invoice_ai_data(&inv_no).map_err(|e| e.to_string())
+            })();
+            let _ = tx.send((inv_no, r));
+        });
+    }
+
+    /// Drain ai_data result nếu có sẵn — gọi từ update loop.
+    pub fn drain_ai_data_result(&mut self) {
+        let Some(rx) = self.ai_data_rx.as_ref() else { return; };
+        while let Ok((no, res)) = rx.try_recv() {
+            if let Some(dlg) = self.ai_data_dialog.as_mut() {
+                if dlg.invoice_no == no {
+                    dlg.state = match res {
+                        Ok(v) => AiDataState::Loaded(v),
+                        Err(e) => AiDataState::Failed(e),
+                    };
+                }
+            }
+        }
     }
 
     /// Patch 37.63: mở modal Đối chiếu.
@@ -1263,6 +1325,28 @@ impl ToKhaiApp {
                                 "📡 #{} — {} ({:.0}%)", invoice_no, step, pct
                             ));
                         }
+                    }
+                }
+                WorkerMsg::BatchDoneSyncHint { owner_id, batch_id } => {
+                    // Patch 37.63.19: Backend báo 1 AI batch xong → cần refresh state.
+                    //  - WORKER: sync_worker_state_once để cập nhật status ready/warning
+                    //    của mọi invoice trong batch.
+                    //  - USER (owner match): sync_user_state_once để refresh row (status
+                    //    + has_ai_data) → UI render folder badge khi click xem JSON.
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    tracing::debug!("BatchDoneSyncHint batch={} owner={}", batch_id, owner_id);
+                    match self.ui_role {
+                        UiRole::Worker => {
+                            self.push_log(LogLevel::Info, format!(
+                                "✅ Batch #{} xong — đồng bộ state từ backend", batch_id
+                            ));
+                            self.sync_worker_state_once();
+                        }
+                        UiRole::User if is_me => {
+                            self.sync_user_state_once();
+                        }
+                        _ => {}
                     }
                 }
                 WorkerMsg::NewUpload { owner_id, flow, folder_name, count } => {
@@ -3824,6 +3908,8 @@ impl eframe::App for ToKhaiApp {
         self.drain_messages();
         // Patch 37.63.12: USER auto-upload trigger (delayed sau drop)
         self.try_user_auto_upload();
+        // Patch 37.63.19: USER ai_data dialog fetch result drain
+        self.drain_ai_data_result();
 
         // Auth gate: nếu chưa đăng nhập → show auth screens, không render main UI
         if self.auth.is_none() {
