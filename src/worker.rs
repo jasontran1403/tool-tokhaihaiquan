@@ -783,11 +783,13 @@ fn batch_upload_phase_with_options(
             Ok(Some(i)) => i, _ => continue,
         };
 
-        if db.has_cross_warning(inv.id).unwrap_or(false) {
-            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
-                message: format!("⛔ Bỏ qua {} (có cross-user warning)", inv.invoice_no) });
-            continue;
-        }
+        // Patch 37.63.25: BỎ check cross-user warning (chỉ có 1 WORKER). Có thể bật lại
+        // phase sau khi hỗ trợ multi-worker. Giữ comment để tham khảo.
+        // if db.has_cross_warning(inv.id).unwrap_or(false) {
+        //     let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+        //         message: format!("⛔ Bỏ qua {} (có cross-user warning)", inv.invoice_no) });
+        //     continue;
+        // }
         if inv.ai_data_json.is_some() && !force { continue; }
         if force && inv.ai_data_json.is_some() { let _ = db.reset_to_uploaded(inv.id); }
 
@@ -1131,7 +1133,8 @@ fn handle_ecus_stage(
         let inv = match db.get_invoice(*id) {
             Ok(Some(i)) => i, _ => continue,
         };
-        if db.has_cross_warning(inv.id).unwrap_or(false) { continue; }
+        // Patch 37.63.25: BỎ check cross-user warning (xem comment ở batch_upload_phase).
+        // if db.has_cross_warning(inv.id).unwrap_or(false) { continue; }
         if inv.ai_data_json.is_none() {
             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
                 message: format!("⏭ Bỏ qua {} (chưa có AI data)", inv.invoice_no) });

@@ -316,6 +316,11 @@ impl ToKhaiApp {
 
         let db = Db::open().expect("open DB");
         let recovered = db.mark_orphans_as_ready().unwrap_or(0);
+        // Patch 37.63.25: setup 1-WORKER → clear cross_warning flag để không block pipeline.
+        let cleared_warnings = db.clear_all_cross_warnings().unwrap_or(0);
+        if cleared_warnings > 0 {
+            tracing::info!("Cleared {} cross_warning flags (1-worker setup)", cleared_warnings);
+        }
         let worker = worker::spawn();
         let overlay = worker.overlay.clone();
 

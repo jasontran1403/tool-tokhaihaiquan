@@ -186,6 +186,17 @@ impl Db {
         Ok(v.map(|s| !s.is_empty()).unwrap_or(false))
     }
 
+    /// Patch 37.63.25: clear tất cả cross_warning flag — chạy khi app start cho setup
+    /// 1-WORKER (không có tranh chấp). Cross_warning từ phase trước đã block pipeline
+    /// ECUS → cần clear để chạy được.
+    pub fn clear_all_cross_warnings(&self) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE invoices SET cross_warning = NULL WHERE cross_warning IS NOT NULL",
+            [],
+        )?;
+        Ok(n)
+    }
+
     pub fn set_cross_warning(&self, invoice_no: &str, warning: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE invoices SET cross_warning = ?1 WHERE invoice_no = ?2",
