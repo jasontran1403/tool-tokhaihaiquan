@@ -15,6 +15,8 @@
 use super::dialog::{self, HandledDialog};
 use super::flight_rules;
 use super::locator::{Locator, get_rect};
+// Patch 37.63.40: timing instrumentation — ghi log ms chi tiết vào file .txt
+use super::timing::{self, StepKind};
 use crate::api_client::AiExtractData;
 use crate::models::{Carrier, EcusStartStep, FinalAction, FlowType};
 use anyhow::{anyhow, Result};
@@ -85,6 +87,16 @@ impl EcusDriver {
 
     pub fn open_eda(&self) -> Result<Locator> {
         use crate::models::{ui_log, ui_log_info, LogLevel};
+        let __t_open_eda = std::time::Instant::now();
+        let __r = self.open_eda_impl();
+        timing::record_step("open_eda", "Form.EDA", StepKind::Full,
+            __t_open_eda.elapsed().as_millis(), __r.is_ok(),
+            match &__r { Err(e) => format!("err={}", e), Ok(_) => String::new() }.as_str());
+        __r
+    }
+
+    fn open_eda_impl(&self) -> Result<Locator> {
+        use crate::models::{ui_log, ui_log_info, LogLevel};
         // Patch 37.25: Nếu form EDA ĐÃ MỞ SẴN → dùng lại.
         if let Ok(existing) = Locator::attach("Tờ khai xuất khẩu - Export declaration") {
             ui_log_info("[open_eda] Form EDA đã mở sẵn → dùng lại (bỏ qua mở mới)");
@@ -137,6 +149,15 @@ impl EcusDriver {
     }
 
     pub fn open_ida(&self) -> Result<Locator> {
+        let __t = std::time::Instant::now();
+        let __r = self.open_ida_impl();
+        timing::record_step("open_ida", "Form.IDA", StepKind::Full,
+            __t.elapsed().as_millis(), __r.is_ok(),
+            match &__r { Err(e) => format!("err={}", e), Ok(_) => String::new() }.as_str());
+        __r
+    }
+
+    fn open_ida_impl(&self) -> Result<Locator> {
         use crate::models::{ui_log, ui_log_info, LogLevel};
         // Patch 37.25: Dùng lại form IDA nếu đã mở sẵn.
         if let Ok(existing) = Locator::attach("Tờ khai nhập khẩu - Import declaration") {
@@ -535,7 +556,11 @@ impl EcusDriver {
 
         // ═══════════════ Ghi ═══════════════
         progress("IDA: Click Ghi", 98.0);
+        let t_ghi_find = std::time::Instant::now();
         let btn_ghi = form.find_button_by_name("Ghi")?;
+        timing::record_step("click_ghi", "Button.Ghi", StepKind::Find,
+            t_ghi_find.elapsed().as_millis(), true, "");
+        let t_ghi_act = std::time::Instant::now();
         if let Ok(r) = btn_ghi.get_bounding_rectangle() {
             let cx = (r.get_left() + r.get_right()) / 2;
             let cy = (r.get_top() + r.get_bottom()) / 2;
@@ -543,9 +568,15 @@ impl EcusDriver {
         } else {
             let _ = Locator::invoke(&btn_ghi);
         }
+        timing::record_step("click_ghi", "Button.Ghi", StepKind::Action,
+            t_ghi_act.elapsed().as_millis(), true, "mouse_click");
         self.sleep_interruptible(2000)?;
         // Patch 37.45: v268 popup "Đã ghi xong" có nút OK → click OK; v264 giữ handle_all_popups.
+        let t_popup = std::time::Instant::now();
         let popups = self.handle_post_action_popup(30_000)?;
+        timing::record_step("handle_post_action_popup", "Dialog.DaGhi", StepKind::Wait,
+            t_popup.elapsed().as_millis(), true,
+            &format!("handled={}", popups.len()));
 
         // Patch 37.62: Đọc STT sau khi Click Ghi thành công, TRƯỚC khi execute_final_action
         // (vì final_action có thể đóng form / mở form mới → STT biến mất).
@@ -865,7 +896,11 @@ impl EcusDriver {
         // Patch 37.14: Mouse click Ghi thay vì UIA Invoke.
         // UIA Invoke block 60s vì Ghi mở modal popup (giống btn import).
         ui_log_info("[export] Click Ghi trên form chính (mouse click)");
+        let t_ghi_find = std::time::Instant::now();
         let btn_ghi = form.find_button_by_name("Ghi")?;
+        timing::record_step("click_ghi", "Button.Ghi", StepKind::Find,
+            t_ghi_find.elapsed().as_millis(), true, "");
+        let t_ghi_act = std::time::Instant::now();
         if let Ok(r) = btn_ghi.get_bounding_rectangle() {
             let cx = (r.get_left() + r.get_right()) / 2;
             let cy = (r.get_top() + r.get_bottom()) / 2;
@@ -874,9 +909,15 @@ impl EcusDriver {
             // Fallback: Invoke (sẽ block nhưng vẫn hoạt động)
             let _ = Locator::invoke(&btn_ghi);
         }
+        timing::record_step("click_ghi", "Button.Ghi", StepKind::Action,
+            t_ghi_act.elapsed().as_millis(), true, "mouse_click");
         self.sleep_interruptible(2000)?; // Patch 37.40
         // Patch 37.45: v268 popup "Đã ghi xong" có nút OK → cần click OK; v264 giữ nguyên.
+        let t_popup = std::time::Instant::now();
         let popups = self.handle_post_action_popup(30_000)?;
+        timing::record_step("handle_post_action_popup", "Dialog.DaGhi", StepKind::Wait,
+            t_popup.elapsed().as_millis(), true,
+            &format!("handled={}", popups.len()));
 
         // Patch 37.62: Đọc STT sau Click Ghi thành công, TRƯỚC final_action.
         self.scroll_form_to_top(form);
@@ -902,6 +943,25 @@ impl EcusDriver {
     ///   - NewDeclaration  → click nút "TK Mới" → chờ 3s → verify Mã loại hình trống
     ///   - SwitchFlow(new) → đóng form hiện tại + mở form flow mới (menu Tờ khai hải quan → Đăng ký mới...)
     fn execute_final_action(
+        &self,
+        form: &Locator,
+        action: FinalAction,
+        current_flow: FlowType,
+    ) -> Result<()> {
+        let __t = std::time::Instant::now();
+        let action_tag = match action {
+            FinalAction::CloseForm => "CloseForm",
+            FinalAction::NewDeclaration => "NewDeclaration",
+            FinalAction::SwitchFlow(_) => "SwitchFlow",
+        };
+        let __r = self.execute_final_action_impl(form, action, current_flow);
+        timing::record_step("execute_final_action", action_tag, StepKind::Full,
+            __t.elapsed().as_millis(), __r.is_ok(),
+            match &__r { Err(e) => format!("err={}", e), Ok(_) => String::new() }.as_str());
+        __r
+    }
+
+    fn execute_final_action_impl(
         &self,
         form: &Locator,
         action: FinalAction,
@@ -1055,7 +1115,17 @@ impl EcusDriver {
 
     fn scroll_form_to_bottom(&self, form: &Locator) {
         use crate::models::ui_log_info;
+        let __t = std::time::Instant::now();
         ui_log_info("[scroll_form_to_bottom] Focus form + Ctrl+End + Page Down × 5");
+        let _ = form.focus_main();
+        // (body below — timing recorded at end)
+        self.scroll_form_to_bottom_impl(form);
+        timing::record_step("scroll_form_to_bottom", "Form", StepKind::Action,
+            __t.elapsed().as_millis(), true, "Ctrl+End + PgDn×5");
+    }
+
+    fn scroll_form_to_bottom_impl(&self, form: &Locator) {
+        use crate::models::ui_log_info;
         let _ = form.focus_main();
         thread::sleep(Duration::from_millis(100));
         let _ = send_ctrl_end();
@@ -1090,6 +1160,13 @@ impl EcusDriver {
     ///
     /// Fallback (không tìm thấy scrollbar/thumb): keyboard Ctrl+Home + Page Up.
     fn scroll_form_to_top(&self, form: &Locator) {
+        let __t = std::time::Instant::now();
+        self.scroll_form_to_top_impl(form);
+        timing::record_step("scroll_form_to_top", "Form", StepKind::Action,
+            __t.elapsed().as_millis(), true, "drag scrollbar / Ctrl+Home");
+    }
+
+    fn scroll_form_to_top_impl(&self, form: &Locator) {
         use crate::models::{ui_log, ui_log_info, LogLevel};
         use uiautomation::controls::ControlType;
         use uiautomation::types::{TreeScope, UIProperty};
@@ -1200,6 +1277,15 @@ impl EcusDriver {
     ///
     /// Strategy: tìm pane 'C1TrueDBGrid1' → SINGLE click sát đáy grid (empty area).
     fn focus_danh_sach_hang_grid(&self, form: &Locator) -> Result<()> {
+        use crate::models::ui_log_info;
+        let __t = std::time::Instant::now();
+        let __r = self.focus_danh_sach_hang_grid_impl(form);
+        timing::record_step("focus_danh_sach_hang_grid", "Grid.DSH", StepKind::Full,
+            __t.elapsed().as_millis(), __r.is_ok(), "");
+        __r
+    }
+
+    fn focus_danh_sach_hang_grid_impl(&self, form: &Locator) -> Result<()> {
         use crate::models::ui_log_info;
         let _ = form.focus_main();
         thread::sleep(Duration::from_millis(150));
@@ -1328,6 +1414,15 @@ impl EcusDriver {
     ///
     /// Trả Some(number string) nếu đọc được + non-empty + nhìn như số; None nếu không.
     fn read_so_to_khai(&self, form: &Locator) -> Option<String> {
+        let __t = std::time::Instant::now();
+        let __r = self.read_so_to_khai_impl(form);
+        timing::record_step("read_so_to_khai", "Edit.STT", StepKind::Full,
+            __t.elapsed().as_millis(), __r.is_some(),
+            match &__r { Some(s) => format!("stt={}", s), None => "not_found".to_string() }.as_str());
+        __r
+    }
+
+    fn read_so_to_khai_impl(&self, form: &Locator) -> Option<String> {
         use crate::models::{ui_log, ui_log_info, LogLevel};
 
         // Tìm label "STT:" (text node)
@@ -1533,6 +1628,10 @@ impl EcusDriver {
 
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field] '{}' = '{}' | tìm {}ms, nhập {}ms", label, value, find_ms, set_ms));
+        // Patch 37.63.40: ghi timing log
+        timing::record_step("set_field", label, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field", label, StepKind::Action, set_ms, true,
+            &format!("value={}", value));
         Ok(())
     }
 
@@ -1560,6 +1659,10 @@ impl EcusDriver {
         thread::sleep(Duration::from_millis(80));
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field/masked] '{}' = '{}' | tìm {}ms, nhập {}ms", label, value, find_ms, set_ms));
+        // Patch 37.63.40: ghi timing log
+        timing::record_step("set_field_masked", label, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_masked", label, StepKind::Action, set_ms, true,
+            &format!("value={}", value));
         Ok(())
     }
 
@@ -1610,6 +1713,9 @@ impl EcusDriver {
         Locator::set_value(&el, value)?;
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field/fuzzy] '{}' = '{}' | tìm {}ms, nhập {}ms", label_partial, value, find_ms, set_ms));
+        timing::record_step("set_field_fuzzy", label_partial, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_fuzzy", label_partial, StepKind::Action, set_ms, true,
+            &format!("value={}", value));
         Ok(())
     }
 
@@ -1700,6 +1806,9 @@ impl EcusDriver {
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field/masked-fuzzy] *{}* n={} = '{}' | tìm {}ms, nhập {}ms",
             label_partial, n, value, find_ms, set_ms));
+        timing::record_step("set_field_masked_fuzzy", label_partial, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_masked_fuzzy", label_partial, StepKind::Action, set_ms, true,
+            &format!("value={} n={}", value, n));
         Ok(())
     }
 
@@ -1790,6 +1899,10 @@ impl EcusDriver {
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field/section] [{}] '{}' = '{}' | tìm {}ms, nhập {}ms",
             section, label, value, find_ms, set_ms));
+        let tag = format!("{}/{}", section, label);
+        timing::record_step("set_field_in_section", &tag, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_in_section", &tag, StepKind::Action, set_ms, true,
+            &format!("value={}", value));
         Ok(())
     }
 
@@ -1835,6 +1948,9 @@ impl EcusDriver {
         let set_ms = t1.elapsed().as_millis();
         ui_log_info(format!("[field/below] '{}' = '{}' | tìm {}ms, nhập {}ms",
             label, value, find_ms, set_ms));
+        timing::record_step("set_field_below_label", label, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_below_label", label, StepKind::Action, set_ms, true,
+            &format!("value={}", value));
         Ok(())
     }
 
@@ -2001,13 +2117,26 @@ impl EcusDriver {
         ui_log_info(format!(
             "[field/f2] '{}' = '{}' | tìm {}ms, popup {}ms, nhập {}ms",
             label, value, find_ms, popup_ms_total, set_ms));
+        timing::record_step("set_field_with_f2", label, StepKind::Find, find_ms, true, "");
+        timing::record_step("set_field_with_f2", label, StepKind::Wait, popup_ms_total, true,
+            "F2 popup");
+        timing::record_step("set_field_with_f2", label, StepKind::Action, set_ms, res.is_ok(),
+            &format!("value={}", value));
         res
     }
 
     fn switch_to_tab(&self, form: &Locator, tab_name: &str) -> Result<()> {
         self.check_stopped()?; // Patch 37.40
-        let tab = form.find_by_name_exact(tab_name)?;
-        Locator::invoke(&tab)?;
+        let t0 = std::time::Instant::now();
+        let tab_r = form.find_by_name_exact(tab_name);
+        let find_ms = t0.elapsed().as_millis();
+        timing::record_step("switch_to_tab", tab_name, StepKind::Find, find_ms, tab_r.is_ok(), "");
+        let tab = tab_r?;
+        let t1 = std::time::Instant::now();
+        let inv_r = Locator::invoke(&tab);
+        let act_ms = t1.elapsed().as_millis();
+        timing::record_step("switch_to_tab", tab_name, StepKind::Action, act_ms, inv_r.is_ok(), "invoke");
+        inv_r?;
         form.invalidate_cache();
         form.invalidate_snapshot(); // Patch 37.27: đổi tab → control khác → rebuild snapshot
         Ok(())
@@ -2018,6 +2147,16 @@ impl EcusDriver {
     /// - 6.0.268 (máy mới): dialog "Nhập danh sách hàng từ file Excel", nút "Thực hiện"
     /// - Khác: throw error đặc biệt "ECUS_VERSION_UNSUPPORTED:X" → app.rs show popup.
     fn import_hang_from_excel(&self, form: &Locator, xlsx_path: &Path) -> Result<()> {
+        let __t = std::time::Instant::now();
+        let __r = self.import_hang_from_excel_impl(form, xlsx_path);
+        timing::record_step("import_hang_from_excel",
+            xlsx_path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+            StepKind::Full, __t.elapsed().as_millis(), __r.is_ok(),
+            match &__r { Err(e) => format!("err={}", e), Ok(_) => String::new() }.as_str());
+        __r
+    }
+
+    fn import_hang_from_excel_impl(&self, form: &Locator, xlsx_path: &Path) -> Result<()> {
         use crate::models::{ui_log, ui_log_info, LogLevel};
         let ver = self.detect_ecus_version()?;
         match ver {
