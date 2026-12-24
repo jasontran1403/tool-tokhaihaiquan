@@ -801,13 +801,22 @@ fn batch_upload_phase_with_options(
             }
         } else { flow_opt = Some(inv.flow); }
 
-        // Patch 37.32: Build files list per flow
+        // Patch 37.32 → 37.63.28: Build files list per flow.
+        // EXPORT CẦN CẢ 2 file: pdf (invoice merged) + xlsx (HANG XUAT danh sách hàng).
+        // Trước đây chỉ gửi pdf → backend lưu 1 file → WORKER download thiếu xlsx → ECUS fail.
         let files = match inv.flow {
             FlowType::Export => {
-                vec![BatchFile {
+                let mut v = vec![BatchFile {
                     role: FileRole::Sci,
                     path: PathBuf::from(&inv.pdf_path),
-                }]
+                }];
+                if let Some(xlsx) = inv.xlsx_path.as_ref().filter(|s| !s.is_empty()) {
+                    v.push(BatchFile {
+                        role: FileRole::Xlsx,
+                        path: PathBuf::from(xlsx),
+                    });
+                }
+                v
             }
             FlowType::Import => {
                 build_import_files(&PathBuf::from(&inv.pdf_path), &inv.extra_files)

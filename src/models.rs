@@ -44,6 +44,9 @@ pub enum FileRole {
     Awb,
     /// Thông báo hàng đến (filename có "thong bao hang den" / "TBHD") — .docx/.doc/.pdf
     Notice,
+    /// Patch 37.63.28: Danh sách hàng xlsx (EXPORT "HANG XUAT..." / IMPORT "HANG NHAP...").
+    /// ECUS automation cần file này để pick trong form "Danh sách hàng".
+    Xlsx,
 }
 
 impl FileRole {
@@ -52,6 +55,7 @@ impl FileRole {
             Self::Sci => "SCI",
             Self::Awb => "AWB",
             Self::Notice => "NOTICE",
+            Self::Xlsx => "XLSX",
         }
     }
     pub fn from_str(s: &str) -> Option<Self> {
@@ -59,6 +63,7 @@ impl FileRole {
             "SCI" => Some(Self::Sci),
             "AWB" => Some(Self::Awb),
             "NOTICE" => Some(Self::Notice),
+            "XLSX" => Some(Self::Xlsx),
             _ => None,
         }
     }

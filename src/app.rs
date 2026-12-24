@@ -1486,20 +1486,20 @@ impl ToKhaiApp {
                                 "✅ Batch #{} xong — đồng bộ state từ backend", batch_id
                             ));
                             self.sync_worker_state_once();
-                            // Patch 37.63.27: nếu Scheduler đang chạy → auto chạy ECUS
-                            // cho các invoice vừa chuyển thành ready (AI xong).
-                            if !matches!(self.scheduler_state, WorkerScheduler::Idle) {
-                                let ready_ids: Vec<i64> = self.rows_all.iter()
-                                    .filter(|r| r.status == InvoiceStatus::Ready)
-                                    .map(|r| r.id).collect();
-                                if !ready_ids.is_empty() {
-                                    self.push_log(LogLevel::Info, format!(
-                                        "🤖 Scheduler auto: tạo tờ khai cho {} invoice ready",
-                                        ready_ids.len()
-                                    ));
-                                    let _ = self.worker.cmd_tx.send(
-                                        WorkerCmd::DownloadAndRunEcus(ready_ids));
-                                }
+                            // Patch 37.63.27 → 37.63.28: AUTO chạy ECUS cho các invoice
+                            // vừa chuyển sang ready (AI xong) — BẤT KỂ scheduler on/off.
+                            // Lý do: user Force xử lý rồi chờ AI → mong tool tự tiếp tạo
+                            // tờ khai luôn, không bắt bấm lại.
+                            let ready_ids: Vec<i64> = self.rows_all.iter()
+                                .filter(|r| r.status == InvoiceStatus::Ready)
+                                .map(|r| r.id).collect();
+                            if !ready_ids.is_empty() {
+                                self.push_log(LogLevel::Info, format!(
+                                    "🤖 AI xong → tự chạy ECUS cho {} invoice",
+                                    ready_ids.len()
+                                ));
+                                let _ = self.worker.cmd_tx.send(
+                                    WorkerCmd::DownloadAndRunEcus(ready_ids));
                             }
                         }
                         UiRole::User if is_me => {
