@@ -606,6 +606,27 @@ impl ApiClient {
         api.data.ok_or_else(|| anyhow!("empty data"))
     }
 
+    /// Patch 37.63.24: WORKER fetch ai_data_json raw của 1 invoice (bất kể owner).
+    /// Lưu vào local SQLite WORKER → pipeline ECUS dùng điền form.
+    /// Trả về Some(raw_json_string) nếu có, None nếu chưa có AI data.
+    pub fn worker_get_invoice_ai_data_raw(&self, invoice_no: &str) -> Result<Option<String>> {
+        let url = format!("{}/api/worker/invoice/{}/ai-data", self.base_url, invoice_no);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let data = api.data.unwrap_or(serde_json::Value::Null);
+        // Check has_data: false → chưa có
+        if let Some(obj) = data.as_object() {
+            if obj.get("has_data") == Some(&serde_json::Value::Bool(false)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(serde_json::to_string(&data).unwrap_or_default()))
+    }
+
     /// Patch 37.63.23: WORKER download 1 file (raw bytes) của invoice theo index.
     pub fn worker_download_file(&self, invoice_no: &str, index: i32) -> Result<Vec<u8>> {
         let url = format!("{}/api/worker/invoice/{}/file/{}",

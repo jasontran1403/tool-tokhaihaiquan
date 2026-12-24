@@ -1291,8 +1291,29 @@ fn do_download_files(
             Ok(Some(i)) => i,
             _ => continue,
         };
-        // Đã có file local → skip download, coi như xong.
+        // Đã có file local → skip download file. Nhưng VẪN kiểm tra ai_data_json
+        // (có thể đã download file từ phase trước, chưa có ai_data). Patch 37.63.24.
         if !inv.folder_path.starts_with("backend://") {
+            if inv.ai_data_json.is_none() {
+                match api.worker_get_invoice_ai_data_raw(&inv.invoice_no) {
+                    Ok(Some(json)) => {
+                        if let Err(e) = db.set_ai_data_by_invoice_no(&inv.invoice_no, &json) {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("⚠ Save AI data {} fail: {}",
+                                    inv.invoice_no, e) });
+                        } else {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("📥 Đã tải AI data invoice {}", inv.invoice_no) });
+                        }
+                    }
+                    Ok(None) => { /* server chưa có */ }
+                    Err(e) => {
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                            message: format!("⚠ Fetch AI data {} fail: {}",
+                                inv.invoice_no, e) });
+                    }
+                }
+            }
             ok_ids.push(*id);
             continue;
         }
@@ -1357,12 +1378,30 @@ fn do_download_files(
                 extras_json.as_deref()) {
             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
                 message: format!("❌ Update DB inv={} fail: {}", inv.invoice_no, e) });
-        } else {
-            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
-                message: format!("✓ Tải {} file invoice {} → {}",
-                    meta.files.len(), inv.invoice_no, folder_str) });
-            ok_ids.push(*id);
+            continue;
         }
+        // Patch 37.63.24: Cũng fetch ai_data_json từ backend + lưu vào local SQLite.
+        // Pipeline ECUS cần ai_data để điền form. Nếu local không có → pipeline sẽ
+        // nghĩ chưa xử lý → re-upload lên backend → backend từ chối "đã có" → fail.
+        match api.worker_get_invoice_ai_data_raw(&inv.invoice_no) {
+            Ok(Some(json)) => {
+                if let Err(e) = db.set_ai_data_by_invoice_no(&inv.invoice_no, &json) {
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                        message: format!("⚠ Save AI data {} fail: {}", inv.invoice_no, e) });
+                }
+            }
+            Ok(None) => {
+                // Invoice chưa qua AI (vẫn status=uploaded) — OK, không cần ai_data
+            }
+            Err(e) => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: format!("⚠ Fetch AI data {} fail: {}", inv.invoice_no, e) });
+            }
+        }
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+            message: format!("✓ Tải {} file invoice {} → {}",
+                meta.files.len(), inv.invoice_no, folder_str) });
+        ok_ids.push(*id);
     }
     ok_ids
 }
