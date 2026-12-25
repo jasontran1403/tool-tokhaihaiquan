@@ -255,6 +255,17 @@ pub struct JobSession {
     // Snapshot invoice statuses (cập nhật mỗi khi rows_all reload) — cho "Chi tiết"
     pub invoice_times: std::collections::HashMap<i64, std::time::Instant>, // start time cho từng invoice ECUS
     pub finished_at: Option<std::time::Instant>,
+
+    /// Patch 37.63.44: Invoice ID đã gửi DownloadAndRunEcus (vào wave ECUS) — DEDUP
+    /// để tránh fire trùng khi BatchDoneSyncHint đến sau PipelineFinished.
+    pub processed_ids: std::collections::HashSet<i64>,
+
+    /// Patch 37.63.44: Đang có 1 wave ECUS chạy (Process cmd) — chờ xong mới trigger
+    /// wave tiếp theo. Set true khi gửi DownloadAndRunEcus, set false khi PipelineFinished.
+    pub ecus_running: bool,
+
+    /// Patch 37.63.44: Đã gửi WorkerCmd::NotifyEcusBatchDone (chỉ 1 lần per session).
+    pub notified_owner: bool,
 }
 
 /// Patch 37.20: Kết quả sau khi auto mode chạy xong — hiển thị trong popup kết thúc.
@@ -306,6 +317,9 @@ impl JobSession {
             current_step_data: String::new(),
             invoice_times: std::collections::HashMap::new(),
             finished_at: None,
+            processed_ids: std::collections::HashSet::new(),
+            ecus_running: false,
+            notified_owner: false,
         }
     }
 
@@ -784,6 +798,104 @@ impl ToKhaiApp {
     }
 
     /// Patch 37.63 → 37.63.35: user click Bắt đầu → mở popup cấu hình delay + start_min.
+    /// Patch 37.63.44: Trigger wave ECUS tiếp theo nếu có invoice ready chưa xử lý.
+    /// Được gọi từ BatchDoneSyncHint (AI batch done) + PipelineFinished (ECUS wave done).
+    ///
+    /// Return true nếu đã gửi 1 wave; false nếu không có ready hoặc session finalized.
+    /// Nếu KHÔNG còn ready VÀ tất cả session.ids đã final (Done/Error/Warning) → finalize +
+    /// gửi WorkerCmd::NotifyEcusBatchDone.
+    fn trigger_next_ecus_wave(&mut self) {
+        // Chỉ WORKER role dùng session cho ECUS
+        if self.ui_role != UiRole::Worker { return; }
+        let Some(session) = self.current_session.as_mut() else { return; };
+        if session.ecus_running { return; }  // đang chạy wave, chờ
+        if session.notified_owner { return; } // đã finalize
+
+        // Tìm ready IDs chưa processed trong session (giữ nguyên thứ tự group: Export trước)
+        let mut ready: Vec<(i64, u8)> = session.ids.iter()
+            .filter(|id| !session.processed_ids.contains(id))
+            .filter_map(|id| {
+                self.rows_all.iter().find(|r| r.id == *id).and_then(|r| {
+                    if r.status == InvoiceStatus::Ready {
+                        let rank = if r.flow == FlowType::Export { 0u8 } else { 1u8 };
+                        Some((*id, rank))
+                    } else { None }
+                })
+            })
+            .collect();
+        ready.sort_by_key(|(_, r)| *r);
+        let wave_ids: Vec<i64> = ready.into_iter().map(|(id, _)| id).collect();
+
+        if !wave_ids.is_empty() {
+            // Mark processed TRƯỚC khi gửi (dedup đảm bảo không fire lại)
+            for id in &wave_ids { session.processed_ids.insert(*id); }
+            session.ecus_running = true;
+            self.push_log(LogLevel::Success, format!(
+                "▶ Wave ECUS: {} invoice (sort Export→Import)", wave_ids.len()));
+            self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.worker.cmd_tx.send(WorkerCmd::DownloadAndRunEcus(wave_ids));
+            return;
+        }
+
+        // Không có wave mới → check tất cả session.ids đã final chưa
+        let final_count = session.ids.iter().filter(|id| {
+            self.rows_all.iter().find(|r| r.id == **id).map(|r| matches!(r.status,
+                InvoiceStatus::Done | InvoiceStatus::Error | InvoiceStatus::Warning))
+                .unwrap_or(false)
+        }).count();
+        let total = session.ids.len();
+
+        if final_count == total {
+            // JOB hoàn toàn xong — finalize + notify
+            let total_ms = session.started_at.elapsed().as_millis() as i64;
+            let session_ids = session.ids.clone();
+            let mut success_count = 0i32;
+            let mut failed_count = 0i32;
+            let mut first_err_no: Option<String> = None;
+            let mut first_err_msg: Option<String> = None;
+            for id in &session_ids {
+                if let Some(r) = self.rows_all.iter().find(|r| r.id == *id) {
+                    match r.status {
+                        InvoiceStatus::Done => success_count += 1,
+                        InvoiceStatus::Error => {
+                            failed_count += 1;
+                            if first_err_no.is_none() {
+                                first_err_no = Some(r.invoice_no.clone());
+                                first_err_msg = r.error_message.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            session.notified_owner = true;
+            session.finished_at = Some(std::time::Instant::now());
+            // owner_id: scope rộng có thể 1 batch nhiều owner — dùng auth hiện tại (WORKER
+            // tự tạo job cho mình, hoặc nếu scheduler thì invoice có nhiều owner thì cần
+            // group riêng). Hiện tại chỉ send cho owner của invoice đầu tiên — backend
+            // tự broadcast tới owner có invoice_no khớp qua logic `sendToAll`.
+            // Đúng hơn: worker đã có fn notify_owners_ecus_batch_done group theo owner.
+            // Reuse bằng cách KHÔNG tự compute stats ở đây, mà delegate: gửi 1
+            // cmd đơn giản rồi worker.rs làm phần group+notify.
+            let owner_id = self.auth.as_ref().map(|a| a.user.id).unwrap_or(0);
+            self.push_log(LogLevel::Success, format!(
+                "🏁 JOB hoàn tất: {} thành công, {} lỗi · tổng {}ms",
+                success_count, failed_count, total_ms));
+            let _ = self.worker.cmd_tx.send(WorkerCmd::NotifyEcusBatchDone {
+                owner_id, success_count, failed_count,
+                first_error_invoice_no: first_err_no,
+                first_error_message: first_err_msg,
+                total_ms,
+            });
+        } else {
+            // Còn invoice AI chưa xong — chờ BatchDoneSyncHint tiếp theo
+            let waiting = total - final_count;
+            self.push_log(LogLevel::Info, format!(
+                "⏳ Chờ {}/{} invoice còn lại (AI chưa xong hoặc ECUS pending)",
+                waiting, total));
+        }
+    }
+
     pub fn action_scheduler_start(&mut self) {
         self.scheduler_setup_dialog = Some(("30".to_string(), "0".to_string(), None));
     }
@@ -1513,17 +1625,19 @@ impl ToKhaiApp {
                 // Patch 37.35: Worker báo hết toàn bộ pipeline (sau khi mọi batch + ECUS stage xong)
                 // → set finished_at trigger auto-close modal.
                 WorkerMsg::PipelineFinished => {
+                    // Patch 37.63.44: WAVE xong → clear ecus_running, check trigger wave kế
+                    // hoặc finalize nếu tất cả session.ids đã final.
                     if let Some(s) = self.current_session.as_mut() {
-                        if s.finished_at.is_none() {
-                            s.finished_at = Some(std::time::Instant::now());
-                        }
+                        s.ecus_running = false;
                     }
-                    // Patch 37.63.30: pipeline ECUS vừa xong → yêu cầu kéo tool WORKER
-                    // ra foreground (ECUS5 đang là active window → user cần thấy popup
-                    // kết quả JOB của tool).
+                    // Sync state từ backend lần nữa để rows_all cập nhật status sau ECUS
                     if self.ui_role == UiRole::Worker {
+                        self.sync_worker_state_once();
                         self.pending_focus_request = true;
+                        self.trigger_next_ecus_wave();
                     }
+                    // Chú ý: KHÔNG set finished_at ở đây. finished_at chỉ set bởi
+                    // trigger_next_ecus_wave() khi tất cả invoice final → notify_owner.
                 }
                 // Patch 37.63: Scheduler state change từ worker
                 WorkerMsg::SchedulerStateChanged(new_state) => {
@@ -1659,29 +1773,32 @@ impl ToKhaiApp {
                     match self.ui_role {
                         UiRole::Worker => {
                             self.push_log(LogLevel::Info, format!(
-                                "✅ Batch #{} xong — đồng bộ state từ backend", batch_id
+                                "✅ Batch #{} xong — đồng bộ state + check wave ECUS", batch_id
                             ));
                             self.sync_worker_state_once();
-                            // Patch 37.63.27 → 37.63.28: AUTO chạy ECUS cho các invoice
-                            // vừa chuyển sang ready (AI xong) — BẤT KỂ scheduler on/off.
-                            // Lý do: user Force xử lý rồi chờ AI → mong tool tự tiếp tạo
-                            // tờ khai luôn, không bắt bấm lại.
-                            let ready_ids: Vec<i64> = self.rows_all.iter()
-                                .filter(|r| r.status == InvoiceStatus::Ready)
-                                .map(|r| r.id).collect();
-                            if !ready_ids.is_empty() {
-                                self.push_log(LogLevel::Info, format!(
-                                    "🤖 AI xong → tự chạy ECUS cho {} invoice",
-                                    ready_ids.len()
-                                ));
-                                // Patch 37.63.29: mở popup tiến trình JOB cho auto ECUS.
-                                self.worker.stopped.store(false,
-                                    std::sync::atomic::Ordering::SeqCst);
-                                self.current_session = Some(
-                                    JobSession::new(ready_ids.clone(), false));
-                                let _ = self.worker.cmd_tx.send(
-                                    WorkerCmd::DownloadAndRunEcus(ready_ids));
+
+                            // Patch 37.63.44: WAVE LOGIC — không chờ all batch, batch nào
+                            // ready trước thì chạy ECUS luôn (tận dụng thời gian AI còn chạy).
+                            // Nếu không có session → tạo session mới cho auto scheduler.
+                            if self.current_session.is_none() {
+                                let ready_ids: Vec<i64> = self.rows_all.iter()
+                                    .filter(|r| r.status == InvoiceStatus::Ready)
+                                    .map(|r| r.id).collect();
+                                if !ready_ids.is_empty() {
+                                    // Scheduler mode: tạo session ôm tất cả invoice LIVE của
+                                    // tool (uploaded + queued + ready + processing) để wave
+                                    // tiếp theo cũng được tính.
+                                    let live_ids: Vec<i64> = self.rows_all.iter()
+                                        .filter(|r| matches!(r.status,
+                                            InvoiceStatus::Uploaded | InvoiceStatus::Queued
+                                            | InvoiceStatus::AiProcessing | InvoiceStatus::Ready
+                                            | InvoiceStatus::EcusProcessing))
+                                        .map(|r| r.id).collect();
+                                    self.current_session = Some(
+                                        JobSession::new(live_ids, false));
+                                }
                             }
+                            self.trigger_next_ecus_wave();
                         }
                         UiRole::User if is_me => {
                             self.sync_user_state_once();

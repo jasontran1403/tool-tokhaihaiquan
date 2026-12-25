@@ -445,6 +445,17 @@ pub enum WorkerCmd {
     /// Patch 37.63.23: Download (nếu chưa có) + self-enqueue Process chạy ECUS automation.
     /// Dùng khi user bấm "Tạo tờ khai".
     DownloadAndRunEcus(Vec<i64>),
+
+    /// Patch 37.63.44: app.rs → worker: sau khi SESSION tổng (nhiều wave ECUS) hoàn
+    /// tất → worker gọi API backend để notify USER (1 lần duy nhất cho cả JOB).
+    NotifyEcusBatchDone {
+        owner_id: i64,
+        success_count: i32,
+        failed_count: i32,
+        first_error_invoice_no: Option<String>,
+        first_error_message: Option<String>,
+        total_ms: i64,
+    },
 }
 
 #[derive(Debug, Clone)]

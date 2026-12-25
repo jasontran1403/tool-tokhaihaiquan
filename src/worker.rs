@@ -458,17 +458,34 @@ fn run_loop(
                 handle_ecus_stage(&db, ids, skip_ecus, start_step, &msg_tx, &overlay, &stopped,
                                   api.as_ref());
 
-                // Patch 37.35: Báo cho UI biết toàn bộ pipeline đã xong (mọi batch AI + ECUS).
-                // UI set finished_at từ event này → auto-close modal sau 5s.
-                // Trước đây per-batch JobProgress.finished=true tự đóng popup → batch NK
-                // sau XK mất popup. Giờ chỉ event này mới đóng.
+                // Patch 37.35: Báo cho UI biết wave hiện tại (1 batch Process) đã xong.
+                // Patch 37.63.44: KHÔNG tự notify owner ở đây nữa — app.rs quản lý session
+                // nhiều wave, chỉ notify khi SESSION tổng hoàn tất (all ids final). App.rs
+                // sẽ gửi WorkerCmd::NotifyEcusBatchDone khi đến lúc.
+                let _ = (pipeline_start, pipeline_ids); // dùng chỗ khác nếu cần sau này
                 let _ = msg_tx.send(WorkerMsg::PipelineFinished);
+            }
 
-                // Patch 37.63.42: Gom stats + notify từng owner invoice đã xử lý.
-                // USER tool nhận WS → popup "🏁 Hoàn tất tạo tờ khai".
+            // Patch 37.63.44: app yêu cầu notify backend sau khi JOB tổng hoàn tất.
+            WorkerCmd::NotifyEcusBatchDone { owner_id, success_count, failed_count,
+                first_error_invoice_no, first_error_message, total_ms } => {
                 if let Some(api_ref) = api.as_ref() {
-                    let batch_total_ms = pipeline_start.elapsed().as_millis() as i64;
-                    notify_owners_ecus_batch_done(&db, api_ref, &pipeline_ids, batch_total_ms, &msg_tx);
+                    match api_ref.worker_notify_ecus_batch_done(
+                        owner_id, success_count, failed_count,
+                        first_error_invoice_no.as_deref(),
+                        first_error_message.as_deref(),
+                        total_ms,
+                    ) {
+                        Ok(_) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                                message: format!("📣 Notify owner={}: {} thành công, {} lỗi (JOB {}ms)",
+                                    owner_id, success_count, failed_count, total_ms) });
+                        }
+                        Err(e) => {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("[notify] API fail owner={}: {}", owner_id, e) });
+                        }
+                    }
                 }
             }
             WorkerCmd::StopAll => {

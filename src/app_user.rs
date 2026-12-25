@@ -254,7 +254,9 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                 ui.label(RichText::new(body).color(Color32::GRAY).size(12.5));
                             }
                             if let Some(ts) = &n.created_at {
-                                ui.label(RichText::new(ts.as_str())
+                                // Patch 37.63.43: format ISO8601 UTC → "hh:mm:ss dd/MM/yyyy" (VN).
+                                let formatted = format_iso_to_vn(ts);
+                                ui.label(RichText::new(formatted)
                                     .color(Color32::GRAY).italics().size(11.0));
                             }
                         });
@@ -908,5 +910,18 @@ fn render_ecus_batch_result_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
     if close_now {
         app.ecus_batch_result_popup = None;
+    }
+}
+
+/// Patch 37.63.43: Convert ISO8601 UTC string → "HH:MM:SS dd/MM/yyyy" theo giờ VN (UTC+7).
+/// Backend lưu Instant → serialize thành "2026-12-24T23:46:33.172975Z" (UTC).
+/// USER muốn xem theo local VN.
+fn format_iso_to_vn(iso: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(iso) {
+        Ok(dt) => {
+            let vn = dt.with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap());
+            vn.format("%H:%M:%S %d/%m/%Y").to_string()
+        }
+        Err(_) => iso.to_string(), // fallback: giữ nguyên nếu parse fail
     }
 }
