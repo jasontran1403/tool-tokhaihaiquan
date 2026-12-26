@@ -265,6 +265,45 @@ fn tag_contains_partname_prefix(tag: &str, prefix: &str) -> bool {
     false
 }
 
+/// Patch 37.63.62: Xóa HOÀN TOÀN folder `tokhai_tool_sanitized_xlsx` trong
+/// temp dir. Gọi khi JOB kết thúc (scheduler done, auto done, force-process
+/// done, create-declaration done) để tránh accumulate file sanitized tạm.
+/// - Không hỏi confirm (JOB có thể đang trong quá trình xử lý tiếp theo).
+/// - Xóa VĨNH VIỄN (std::fs::remove_dir_all), KHÔNG vào Recycle Bin.
+/// - Best-effort: nếu folder đang bị lock bởi process khác (ECUS đang đọc
+///   file), log warn và bỏ qua. Lần gọi sau sẽ dọn tiếp.
+/// - Trả về số file đã xóa (0 nếu folder không tồn tại).
+pub fn clean_sanitized_folder() -> usize {
+    let dir = std::env::temp_dir().join("tokhai_tool_sanitized_xlsx");
+    if !dir.exists() {
+        tracing::debug!("[xlsx_sanitize] clean: folder không tồn tại, skip");
+        return 0;
+    }
+    // Đếm files trước khi xóa
+    let n_files = std::fs::read_dir(&dir)
+        .map(|rd| rd.filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file()).count())
+        .unwrap_or(0);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(_) => {
+            tracing::info!(
+                "[xlsx_sanitize] clean: đã xóa {} file sanitized từ {}",
+                n_files, dir.display());
+            // Tạo lại folder rỗng để lần sanitize kế không phải tạo lại
+            let _ = std::fs::create_dir_all(&dir);
+            n_files
+        }
+        Err(e) => {
+            tracing::warn!(
+                "[xlsx_sanitize] clean: không xóa được folder {} ({}). \
+                 Có thể file đang bị lock bởi ECUS/process khác. \
+                 Lần JOB sau sẽ thử lại.",
+                dir.display(), e);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

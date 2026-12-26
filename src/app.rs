@@ -1095,6 +1095,14 @@ impl ToKhaiApp {
             }
             session.notified_owner = true;
             session.finished_at = Some(std::time::Instant::now());
+            // Patch 37.63.62 (Phase #18): JOB kết thúc thực sự (notified_owner) →
+            // clean temp folder tokhai_tool_sanitized_xlsx. Xóa VĨNH VIỄN,
+            // không confirm. Log số file đã xóa qua tracing.
+            let n_cleaned = crate::automation::xlsx_sanitize::clean_sanitized_folder();
+            if n_cleaned > 0 {
+                self.push_log(LogLevel::Info, format!(
+                    "🧹 Dọn {} file sanitized tạm (JOB done)", n_cleaned));
+            }
             // owner_id: scope rộng có thể 1 batch nhiều owner — dùng auth hiện tại (WORKER
             // tự tạo job cho mình, hoặc nếu scheduler thì invoice có nhiều owner thì cần
             // group riêng). Hiện tại chỉ send cho owner của invoice đầu tiên — backend
@@ -2614,6 +2622,12 @@ impl ToKhaiApp {
     /// Patch 37.20: Kết thúc auto mode + hiển thị popup kết quả (tổng tgian, median per invoice).
     /// Gọi khi all invoices done + auto_mode đang Running.
     fn finish_auto_with_result(&mut self) {
+        // Patch 37.63.62 (Phase #18): JOB auto done → clean sanitized folder.
+        let n_cleaned = crate::automation::xlsx_sanitize::clean_sanitized_folder();
+        if n_cleaned > 0 {
+            self.push_log(LogLevel::Info, format!(
+                "🧹 Dọn {} file sanitized tạm (Auto JOB done)", n_cleaned));
+        }
         // Snapshot stats từ session hiện tại
         let Some(s) = self.current_session.as_ref() else {
             self.auto_mode = AutoMode::Off;
