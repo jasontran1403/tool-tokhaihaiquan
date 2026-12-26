@@ -21,6 +21,11 @@ pub struct Locator {
     /// Patch 37.26: Snapshot 1-lần của toàn bộ cây form để tránh quét lại UIA
     /// (find_all Descendants) cho MỖI field. Xem FormSnapshot + ensure_snapshot.
     snapshot: RefCell<Option<FormSnapshot>>,
+    /// Patch 37.63.47: Cache (scrollbar, thumb) UIElement của form. Lần đầu scroll
+    /// tìm hết ~3-4s (UIA find_all Descendants); lần sau reuse reference → ~400ms.
+    /// Element references vẫn valid giữa các invoice vì form window không đổi.
+    /// Khi reference stale (form đóng/mở lại) → scroll_form_to_top sẽ invalidate.
+    pub scroll_cache: RefCell<Option<(UIElement, UIElement)>>,
 }
 
 /// Patch 37.26: Ảnh chụp các element của form tại 1 thời điểm.
@@ -64,6 +69,7 @@ impl Locator {
             uia, form,
             cache: RefCell::new(HashMap::new()),
             snapshot: RefCell::new(None),
+            scroll_cache: RefCell::new(None),
         }
     }
 
@@ -405,6 +411,32 @@ impl Locator {
         Ok(list)
     }
 
+    /// Patch 37.63.46: Trả về (Rect, UIElement) pairs từ snapshot cache.
+    /// Dùng cho read_so_to_khai + các helper cần filter edits bằng toạ độ mà
+    /// KHÔNG muốn gọi get_bounding_rectangle() per element (UIA call ~50ms).
+    /// Snapshot rect là tương đối theo khung chụp — đủ chính xác cho filter y/x.
+    pub fn edits_with_rects(&self) -> Result<Vec<(Rect, UIElement)>> {
+        if self.ensure_snapshot().is_ok() {
+            if let Some(snap) = self.snapshot.borrow().as_ref() {
+                return Ok(snap.edits.clone());
+            }
+        }
+        // Fallback: query live nếu snapshot build fail
+        let cond = self.uia.create_property_condition(
+            UIProperty::ControlType,
+            uiautomation::variants::Variant::from(ControlType::Edit as i32),
+            None,
+        )?;
+        let list = self.form.find_all(TreeScope::Descendants, &cond)?;
+        let mut out = Vec::new();
+        for el in list {
+            if let Ok(r) = get_rect(&el) {
+                out.push((r, el));
+            }
+        }
+        Ok(out)
+    }
+
     /// Patch 37.26: find_edit_near_rect dùng rect đã có sẵn trong snapshot
     /// (không gọi get_rect() cho từng Edit nữa) — khớp TƯƠNG ĐỐI với anchor.
     fn find_edit_near_rect_snap(&self, anchor: Rect, n: usize) -> Option<UIElement> {
@@ -421,6 +453,26 @@ impl Locator {
     }
 
     pub fn find_button_by_name(&self, name: &str) -> Result<UIElement> {
+        // Patch 37.63.46: Thử snapshot trước — snapshot.named chứa TẤT CẢ element có
+        // Name (bao gồm Button). Trước đây UIA find_all TreeScope::Descendants mất ~3.5s
+        // cho form lớn (log click_ghi FIND 3511ms). Snapshot match in-memory ~0ms.
+        // Nếu snapshot miss (snapshot chưa build hoặc button không có Name trong snapshot
+        // — vd stale sau TK Mới), fallback UIA query như cũ.
+        if self.ensure_snapshot().is_ok() {
+            if let Some(snap) = self.snapshot.borrow().as_ref() {
+                for (n, _rect, el) in &snap.named {
+                    if n == name {
+                        // Verify ControlType = Button (snapshot.named có cả label, edit...)
+                        if let Ok(ct) = el.get_control_type() {
+                            if (ct as i32) == (ControlType::Button as i32) {
+                                return Ok(el.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: UIA query (chậm nhưng chắc chắn)
         let cond_type = self.uia.create_property_condition(
             UIProperty::ControlType,
             uiautomation::variants::Variant::from(ControlType::Button as i32),

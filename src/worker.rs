@@ -1270,6 +1270,19 @@ fn handle_ecus_stage(
             let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
             continue;
         }
+        // Patch 37.63.45: Trước đây IMPORT chỉ validate xlsx trong folder_scanner (strict,
+        // thiếu xlsx → invoice bị đưa vào invalid). Nhưng khi download từ backend, nếu
+        // backend chưa có file "HANG NHAP_<CODE>_*.xlsx" thì xlsx_path = None → pipeline
+        // vẫn chạy và SKIP tab "Danh sách hàng" hoàn toàn → tờ khai NK trống hàng
+        // (bug BUG C user báo). Giờ fail-fast với thông báo rõ để user biết cần upload.
+        if inv.flow == FlowType::Import && xlsx_path_opt.is_none() {
+            let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
+                Some("Thiếu xlsx 'HANG NHAP_<Mã loại hình>_...' — upload file Danh sách hàng NK rồi thử lại"));
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ {} (NK): thiếu file 'HANG NHAP_*.xlsx' → bỏ qua, tab 'Danh sách hàng' sẽ trống. Vui lòng upload file xlsx NK rồi retry", inv.invoice_no) });
+            let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
+            continue;
+        }
 
         let final_action = {
             let mut next_flow: Option<FlowType> = None;

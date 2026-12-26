@@ -101,40 +101,42 @@ impl EcusDriver {
         if let Ok(existing) = Locator::attach("Tờ khai xuất khẩu - Export declaration") {
             ui_log_info("[open_eda] Form EDA đã mở sẵn → dùng lại (bỏ qua mở mới)");
             let _ = ensure_window_maximized(&existing);
+            // Patch 37.63.45: pre-warm snapshot — tránh 4s lag ở field đầu
+            self.prewarm_form_snapshot(&existing, "EDA");
             return Ok(existing);
         }
 
         // Patch 37.43: Nếu form NHẬP khẩu (IDA) đang mở nhầm → ĐÓNG trước khi mở EDA.
-        // Trước đây open_eda() thẳng vào menu → mở EDA mới nhưng IDA vẫn open.
-        // Attach + fill có thể match nhầm sang IDA → "Mã phân loại hàng hóa" bị read-only.
         if let Ok(wrong) = Locator::attach("Tờ khai nhập khẩu - Import declaration") {
             ui_log(LogLevel::Warn,
                 "[open_eda] ⚠ Form IDA đang mở nhầm → đóng trước khi mở EDA");
             let _ = self.close_form_window(&wrong, "IDA");
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(300)); // Patch 37.63.45: 500→300ms
         }
 
         // Chưa có form → mở mới qua menu.
         ui_log_info("[open_eda] Mở form EDA qua menu");
         let main = Locator::attach_main_only()?;
         main.focus_main()?;
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(80)); // Patch 37.63.45: 150→80ms
         send_key(VK_ESCAPE)?;
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50)); // Patch 37.63.45: 100→50ms
         send_alt_combo(VK_T)?;
-        thread::sleep(Duration::from_millis(400));
+        // Patch 37.63.45: 400→200ms. Menu dropdown xuất hiện < 150ms; nếu invoke_name
+        // fail thì retry path bên dưới sẽ handle. Tiết kiệm 200ms × 5 invoice = 1s/JOB.
+        thread::sleep(Duration::from_millis(200));
         // Patch 37.47: Retry menu item nếu Alt+T miss (focus bị mất do invoice trước)
         let menu_item = "Đăng ký mới tờ khai xuất khẩu (EDA)";
         if let Err(e1) = main.invoke_name(menu_item) {
             ui_log(LogLevel::Warn, format!(
                 "[open_eda] Menu lần 1 fail ({}), retry Alt+T", e1));
             let _ = send_key(VK_ESCAPE);
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(200)); // 300→200ms
             let _ = dialog::handle_all_popups(&self.uia, 2_000);
             main.focus_main()?;
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(150)); // 250→150ms
             send_alt_combo(VK_T)?;
-            thread::sleep(Duration::from_millis(700));
+            thread::sleep(Duration::from_millis(400)); // 700→400ms
             main.invoke_name(menu_item)?;
         }
 
@@ -143,9 +145,86 @@ impl EcusDriver {
         let open_ms = t_open.elapsed().as_millis();
         let t_max = std::time::Instant::now();
         ensure_window_maximized(&form)?;
-        ui_log_info(format!("[open_eda] Mở form xong | chờ form {}ms, maximize {}ms",
-            open_ms, t_max.elapsed().as_millis()));
+        let max_ms = t_max.elapsed().as_millis();
+        // Patch 37.63.45: Pre-warm snapshot ngay sau maximize. Lý do: lần find_edit_after_label
+        // ĐẦU TIÊN trên form mới mất ~3-4s để UIA walk toàn descendants (snapshot build).
+        // Dời chi phí 3-4s này sang open_eda để không ăn vào field "Mã loại hình" đầu.
+        // Field đầu sau khi pre-warm chỉ còn ~50ms thay vì 3-4s.
+        let t_warm = std::time::Instant::now();
+        self.prewarm_form_snapshot(&form, "EDA");
+        ui_log_info(format!("[open_eda] Mở form xong | chờ form {}ms, maximize {}ms, pre-warm snapshot {}ms",
+            open_ms, max_ms, t_warm.elapsed().as_millis()));
         Ok(form)
+    }
+
+    /// Patch 37.63.45: Pre-warm snapshot — chạy 1 lần find_edit_after_label dummy để
+    /// trigger UIA quét toàn bộ descendants + build snapshot (patch 37.26). Sau đó các
+    /// set_field tiếp theo khớp qua snapshot in-memory, không gọi UIA nữa → FIND ~0ms.
+    /// An toàn khi label không tồn tại (dummy): ignore error, snapshot vẫn được build
+    /// qua ensure_snapshot() trong find_edit_after_label.
+    fn prewarm_form_snapshot(&self, form: &Locator, flow_tag: &str) {
+        use crate::models::ui_log_info;
+        // Dummy find: label "Mã loại hình:" tồn tại ở cả EDA + IDA tab 1
+        let _ = form.find_edit_after_label("Mã loại hình:", 0);
+        // Patch 37.63.47: Pre-warm scrollbar lookup luôn trong lúc open form.
+        // find_all(ScrollBar descendants) mất ~3-4s — dời sang đây để scroll_form_to_top
+        // invoice đầu không bị 4s lag. Hoàn toàn trong suốt với user vì open_eda vốn
+        // đã chờ form render (~25s), 3s pre-warm scroll là noise.
+        self.prewarm_scroll_cache(form, flow_tag);
+        ui_log_info(format!("[prewarm/{}] Snapshot + scroll cache đã sẵn sàng", flow_tag));
+    }
+
+    /// Patch 37.63.47: Pre-warm scrollbar + thumb cache của Locator để lần scroll
+    /// đầu tiên không bị 4s UIA find_all Descendants. Silent — ignore error (không
+    /// phải form nào cũng có scrollbar, vd form reused đã scroll ở top).
+    fn prewarm_scroll_cache(&self, form: &Locator, flow_tag: &str) {
+        use crate::models::ui_log_info;
+        use uiautomation::controls::ControlType;
+        use uiautomation::types::{TreeScope, UIProperty};
+        use uiautomation::variants::Variant;
+
+        // Nếu đã cached rồi (vd form reused) → skip
+        if form.scroll_cache.borrow().is_some() {
+            return;
+        }
+
+        let t0 = std::time::Instant::now();
+        let scrollbars = form.uia
+            .create_property_condition(
+                UIProperty::ControlType,
+                Variant::from(ControlType::ScrollBar as i32),
+                None,
+            )
+            .ok()
+            .and_then(|c| form.form.find_all(TreeScope::Descendants, &c).ok())
+            .unwrap_or_default();
+
+        let mut best: Option<uiautomation::UIElement> = None;
+        let mut best_h = -1;
+        for el in scrollbars {
+            if let Ok(r) = el.get_bounding_rectangle() {
+                let (w, h) = (r.get_width(), r.get_height());
+                if h > w && h > best_h {
+                    best_h = h;
+                    best = Some(el);
+                }
+            }
+        }
+
+        if let Some(sb) = best {
+            let thumb_el = form.uia.create_true_condition().ok()
+                .and_then(|c| sb.find_all(TreeScope::Children, &c).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|c| c.get_control_type()
+                    .map(|t| (t as i32) != (ControlType::Button as i32)).unwrap_or(false));
+            if let Some(t) = thumb_el {
+                *form.scroll_cache.borrow_mut() = Some((sb, t));
+                ui_log_info(format!(
+                    "[prewarm_scroll/{}] Scrollbar + thumb cached trong {}ms",
+                    flow_tag, t0.elapsed().as_millis()));
+            }
+        }
     }
 
     pub fn open_ida(&self) -> Result<Locator> {
@@ -163,6 +242,8 @@ impl EcusDriver {
         if let Ok(existing) = Locator::attach("Tờ khai nhập khẩu - Import declaration") {
             ui_log_info("[open_ida] Form IDA đã mở sẵn → dùng lại (bỏ qua mở mới)");
             let _ = ensure_window_maximized(&existing);
+            // Patch 37.63.45: pre-warm snapshot
+            self.prewarm_form_snapshot(&existing, "IDA");
             return Ok(existing);
         }
 
@@ -171,34 +252,36 @@ impl EcusDriver {
             ui_log(LogLevel::Warn,
                 "[open_ida] ⚠ Form EDA đang mở nhầm → đóng trước khi mở IDA");
             let _ = self.close_form_window(&wrong, "EDA");
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(300)); // Patch 37.63.45: 500→300ms
         }
 
         ui_log_info("[open_ida] Mở form IDA qua menu");
         let main = Locator::attach_main_only()?;
         main.focus_main()?;
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(80));   // Patch 37.63.45: 150→80ms
         send_key(VK_ESCAPE)?;
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));   // Patch 37.63.45: 100→50ms
         send_alt_combo(VK_T)?;
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(200));  // Patch 37.63.45: 400→200ms
         // Patch 37.47: Retry menu item nếu Alt+T miss (focus bị mất do invoice trước)
         let menu_item = "Đăng ký mới tờ khai nhập khẩu (IDA)";
         if let Err(e1) = main.invoke_name(menu_item) {
             ui_log(LogLevel::Warn, format!(
                 "[open_ida] Menu lần 1 fail ({}), retry Alt+T", e1));
             let _ = send_key(VK_ESCAPE);
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(200));
             let _ = dialog::handle_all_popups(&self.uia, 2_000);
             main.focus_main()?;
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(150));
             send_alt_combo(VK_T)?;
-            thread::sleep(Duration::from_millis(700));
+            thread::sleep(Duration::from_millis(400));
             main.invoke_name(menu_item)?;
         }
 
         let form = attach_form_with_retry("Tờ khai nhập khẩu - Import declaration")?;
         ensure_window_maximized(&form)?;
+        // Patch 37.63.45: pre-warm snapshot
+        self.prewarm_form_snapshot(&form, "IDA");
         Ok(form)
     }
 
@@ -419,7 +502,21 @@ impl EcusDriver {
 
             // ── Nhóm 4: Hóa đơn thương mại ──
             progress("IDA: Hóa đơn thương mại", 86.0);
-            self.set_field(form, "Phân loại hình thức hóa đơn:", "A", 0)?;
+            // Patch 37.63.45: "Phân loại hình thức hóa đơn:" là VB6 dropdown có
+            // validation (chỉ accept các code A/B/D trong list). ValuePattern
+            // set_value("A") trả OK giả nhưng VB6 LostFocus validate → clear vì
+            // không trigger KeyPress autocomplete chain. Phải mở dropdown + chọn
+            // list item "Hóa đơn thương mại" (hoặc gõ keyboard A + Enter) như
+            // user thao tác tay. set_dropdown_field đã có sẵn: Strategy 1 focus
+            // edit + keyboard type + Tab (trigger autocomplete), Strategy 2
+            // geometry click dropdown button + keyboard + Enter fallback.
+            // Mirror EXPORT L735 vẫn dùng set_field_masked (keyboard typing),
+            // nhưng IDA cần click dropdown chắc chắn hơn vì tab mới (TTC2) focus
+            // đôi khi chưa settle 100% khi vào field đầu tiên.
+            self.set_dropdown_field(form, "Phân loại hình thức hóa đơn:", "A")?;
+            // Patch 37.63.45: sau dropdown settle thêm 150ms trước field kế
+            // tránh ValuePattern set_value cho "Số hóa đơn:" bị đẩy vào dropdown.
+            thread::sleep(Duration::from_millis(150));
             self.set_field(form, "Số hóa đơn:", &data.so_hoa_don, 0)?;
 
             // Ngày phát hành = ngày hóa đơn (SCI Ship Date, dd/MM/yyyy)
@@ -540,6 +637,9 @@ impl EcusDriver {
         }
 
         // ═══════════════ TAB 3: Danh sách hàng ═══════════════
+        // Patch 37.63.45: Trước đây khi xlsx_path=None thì SILENT SKIP → tờ khai NK trống
+        // hàng (BUG C). Giờ: worker.rs đã fail-fast nếu thiếu xlsx. Nhưng vẫn giữ Option
+        // check ở đây (phòng path qua start_step custom). Log Warn rõ ràng nếu skip.
         if let Some(xlsx) = xlsx_path {
             progress("IDA: Chuyển tab Danh sách hàng — Import Excel", 94.0);
             self.switch_to_tab(form, "Danh sách hàng")?;
@@ -550,6 +650,11 @@ impl EcusDriver {
             progress("IDA: Quay lại Thông tin chung", 97.0);
             self.switch_to_tab(form, "Thông tin chung")?;
             self.sleep_interruptible(300)?;
+        } else {
+            ui_log(LogLevel::Warn,
+                "⚠ [IDA] xlsx_path=None → BỎ QUA tab 'Danh sách hàng'. Tờ khai NK sẽ KHÔNG có dòng hàng nào. \
+                 Nguyên nhân thường gặp: folder NK thiếu file 'HANG NHAP_<Mã loại hình>_*.xlsx'. \
+                 Kiểm tra lại file upload + retry.".to_string());
         }
 
         self.check_stopped()?;
@@ -570,7 +675,10 @@ impl EcusDriver {
         }
         timing::record_step("click_ghi", "Button.Ghi", StepKind::Action,
             t_ghi_act.elapsed().as_millis(), true, "mouse_click");
-        self.sleep_interruptible(2000)?;
+        // Patch 37.63.46: sleep 2000→400ms. handle_post_action_popup bên dưới đã poll
+        // 100ms (xem wait_and_click_ok_popup) — sleep cứng 2s trước nó là dead wait.
+        // 400ms đủ để VB6 bắt đầu validate + show popup.
+        self.sleep_interruptible(400)?;
         // Patch 37.45: v268 popup "Đã ghi xong" có nút OK → click OK; v264 giữ handle_all_popups.
         let t_popup = std::time::Instant::now();
         let popups = self.handle_post_action_popup(30_000)?;
@@ -578,16 +686,14 @@ impl EcusDriver {
             t_popup.elapsed().as_millis(), true,
             &format!("handled={}", popups.len()));
 
-        // Patch 37.62: Đọc STT sau khi Click Ghi thành công, TRƯỚC khi execute_final_action
-        // (vì final_action có thể đóng form / mở form mới → STT biến mất).
-        // Scroll form lên trên trước — STT ở top-right.
-        self.scroll_form_to_top(form);
-        thread::sleep(Duration::from_millis(300));
-        let so_to_khai = self.read_so_to_khai(form);
-        if let Some(ref s) = so_to_khai {
-            use crate::models::{ui_log, LogLevel};
-            ui_log(LogLevel::Success, format!("[IDA] STT tờ khai = {}", s));
-        }
+        // Patch 37.63.45: IDA KHÔNG hiển thị STT ngay sau Ghi (khác EDA).
+        // Theo log timing 06:44 → 06:53, 100% invoice IMPORT đều "✗ read_so_to_khai not_found"
+        // tốn trung bình 7s (find label + scan all_edits) + 5s scroll trước đó = 12s lãng phí
+        // cho mỗi tờ khai NK. STT NK chỉ hiện sau khi chọn "Khai trước..." ở menu pipeline sau.
+        // → Skip scroll + read ngay tại đây; để trống so_to_khai cho worker (worker cũng xử lý None).
+        use crate::models::ui_log_info;
+        ui_log_info("[IDA] Bỏ qua read STT (IDA không hiển thị STT sau Ghi — tiết kiệm ~12s/invoice)");
+        let so_to_khai: Option<String> = None;
 
         progress("Hoàn tất — thực hiện hành động cuối", 99.0);
         let _ = self.execute_final_action(form, final_action, FlowType::Import);
@@ -911,7 +1017,8 @@ impl EcusDriver {
         }
         timing::record_step("click_ghi", "Button.Ghi", StepKind::Action,
             t_ghi_act.elapsed().as_millis(), true, "mouse_click");
-        self.sleep_interruptible(2000)?; // Patch 37.40
+        // Patch 37.63.46: sleep 2000→400ms (xem comment ở process_import L620)
+        self.sleep_interruptible(400)?;
         // Patch 37.45: v268 popup "Đã ghi xong" có nút OK → cần click OK; v264 giữ nguyên.
         let t_popup = std::time::Instant::now();
         let popups = self.handle_post_action_popup(30_000)?;
@@ -1001,24 +1108,36 @@ impl EcusDriver {
                     let _ = Locator::invoke(&btn_tk_moi);
                 }
                 // Confirm dialog "Bạn có muốn tạo mới tờ khai?" nếu có
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(300)); // Patch 37.63.46: 500→300ms
                 let _ = dialog::handle_all_popups(&self.uia, 2_000)?;
-                // Wait 3s cho form reset
-                thread::sleep(Duration::from_millis(3000));
+                // Patch 37.63.46: Thay sleep(3000) cứng bằng poll Mã loại hình emptied.
+                // Form reset thường xong trong 500-1500ms; sleep 3s LUÔN dư ~1.5-2s/invoice.
+                // Snapshot cần invalidate (form content reset), ensure_snapshot rebuild 1 lần.
+                form.invalidate_snapshot();
+                let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+                let mut reset_ok = false;
+                while std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(150));
+                    if self.check_stopped().is_err() { break; }
+                    if let Ok(el) = form.find_edit_after_label("Mã loại hình:", 0) {
+                        let v = Locator::get_value(&el).unwrap_or_default();
+                        if v.trim().is_empty() {
+                            reset_ok = true;
+                            ui_log_info(format!(
+                                "[final] TK Mới form reset xong sau {}ms (poll)",
+                                3500 - (deadline.saturating_duration_since(std::time::Instant::now())).as_millis()));
+                            break;
+                        }
+                    }
+                }
+                if !reset_ok {
+                    ui_log(LogLevel::Warn,
+                        "[final] TK Mới: poll reset timeout 3.5s — form có thể chưa reset, vẫn tiếp tục");
+                }
                 // Patch 37.19: Form sau TK Mới VẪN đang scroll ở đáy → PHẢI cuộn
                 // ngược lên đỉnh, nếu không "Mã loại hình" off-screen → crash ECUS5.
                 ui_log_info("[final] TK Mới — scroll form về đỉnh trước khi fill invoice kế");
                 self.scroll_form_to_top(form);
-                // Verify: Mã loại hình phải trống
-                if let Ok(el) = form.find_edit_after_label("Mã loại hình:", 0) {
-                    let v = Locator::get_value(&el).unwrap_or_default();
-                    if v.trim().is_empty() {
-                        ui_log_info("[final] TK Mới OK — Mã loại hình trống, sẵn sàng invoice kế tiếp");
-                    } else {
-                        ui_log(LogLevel::Warn, format!(
-                            "[final] TK Mới: Mã loại hình vẫn còn '{}' — form chưa reset?", v));
-                    }
-                }
                 Ok(())
             }
             FinalAction::SwitchFlow(new_flow) => {
@@ -1172,97 +1291,137 @@ impl EcusDriver {
         use uiautomation::types::{TreeScope, UIProperty};
         use uiautomation::variants::Variant;
 
-        ui_log_info("[scroll_form_to_top] Kéo thanh trượt dọc lên đỉnh");
+        // Patch 37.63.47: User confirm Ctrl+Home KHÔNG scroll được form VB6 này — BẮT
+        // BUỘC drag scrollbar. Revert Phase #2 keyboard-first (phí ~800ms failed try).
+        //
+        // Bottleneck thật (log 06:45:07 scroll_form_to_top=4734ms):
+        //   - mouse_drag_abs ~300ms + sleep(300) = 600ms (phần "cầm scroll + kéo")
+        //   - 4000ms CÒN LẠI = UIA find_all(TreeScope::Descendants) để locate scrollbar
+        //     trên form có hàng trăm descendants.
+        // → Fix: CACHE scrollbar + thumb UIElement vào Locator sau lần đầu tìm thấy.
+        //   Scrollbar là element của form window (không đổi giữa invoice), reference
+        //   vẫn valid. Invocation sau chỉ gọi get_bounding_rectangle (~50ms) × 2 + drag
+        //   = ~400ms, tiết kiệm ~4s per invoice (×2 scroll per invoice = ~8s/invoice).
 
-        // 1. Tìm scrollbar dọc của form. Trong tất cả ScrollBar descendants, chọn cái
-        //    "cao hơn rộng" (vertical) và có chiều cao LỚN NHẤT → chính là scrollbar
-        //    của form (không phụ thuộc Name 'Vertical' nên không lo đa ngôn ngữ).
-        let scrollbars = form.uia
-            .create_property_condition(
-                UIProperty::ControlType,
-                Variant::from(ControlType::ScrollBar as i32),
-                None,
-            )
-            .ok()
-            .and_then(|c| form.form.find_all(TreeScope::Descendants, &c).ok())
-            .unwrap_or_default();
+        ui_log_info("[scroll_form_to_top] Lookup scrollbar (có cache)");
 
-        let mut best: Option<(uiautomation::UIElement, i32)> = None; // (scrollbar, top_y)
-        let mut best_h = -1;
-        for el in scrollbars {
-            if let Ok(r) = el.get_bounding_rectangle() {
-                let (w, h) = (r.get_width(), r.get_height());
-                if h > w && h > best_h {
-                    best_h = h;
-                    best = Some((el, r.get_top()));
+        // Thử lấy từ cache trước
+        let cached = form.scroll_cache.borrow().clone();
+        let (sb_el, thumb) = if let Some((s, t)) = cached {
+            ui_log_info("[scroll_form_to_top] ✓ Dùng scrollbar + thumb từ cache (fast path)");
+            (s, t)
+        } else {
+            // Lần đầu: find scrollbar (chậm ~3-4s) rồi cache lại
+            ui_log_info("[scroll_form_to_top] Cache miss → UIA find scrollbar lần đầu");
+            let scrollbars = form.uia
+                .create_property_condition(
+                    UIProperty::ControlType,
+                    Variant::from(ControlType::ScrollBar as i32),
+                    None,
+                )
+                .ok()
+                .and_then(|c| form.form.find_all(TreeScope::Descendants, &c).ok())
+                .unwrap_or_default();
+
+            let mut best: Option<uiautomation::UIElement> = None;
+            let mut best_h = -1;
+            for el in scrollbars {
+                if let Ok(r) = el.get_bounding_rectangle() {
+                    let (w, h) = (r.get_width(), r.get_height());
+                    if h > w && h > best_h {
+                        best_h = h;
+                        best = Some(el);
+                    }
                 }
             }
-        }
 
-        let (sb_el, sb_top) = match best {
-            Some(v) => v,
-            None => {
+            let sb = match best {
+                Some(v) => v,
+                None => {
+                    ui_log(LogLevel::Warn,
+                        "[scroll_form_to_top] Không thấy scrollbar dọc → fallback keyboard");
+                    self.scroll_top_keyboard(form);
+                    return;
+                }
+            };
+
+            let thumb_el = form.uia.create_true_condition().ok()
+                .and_then(|c| sb.find_all(TreeScope::Children, &c).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .find(|c| c.get_control_type()
+                    .map(|t| (t as i32) != (ControlType::Button as i32)).unwrap_or(false));
+
+            let t = match thumb_el {
+                Some(t) => t,
+                None => {
+                    ui_log(LogLevel::Warn,
+                        "[scroll_form_to_top] Không thấy thumb → fallback keyboard");
+                    self.scroll_top_keyboard(form);
+                    return;
+                }
+            };
+
+            // Lưu vào cache cho lần sau
+            *form.scroll_cache.borrow_mut() = Some((sb.clone(), t.clone()));
+            ui_log_info("[scroll_form_to_top] ✓ Đã cache scrollbar + thumb — scroll lần sau sẽ fast");
+            (sb, t)
+        };
+
+        // Lấy rect tươi (thumb có thể đã di chuyển do scroll trước đó)
+        let sb_top = match sb_el.get_bounding_rectangle() {
+            Ok(r) => r.get_top(),
+            Err(_) => {
+                // Element stale → invalidate cache + fallback
+                *form.scroll_cache.borrow_mut() = None;
                 ui_log(LogLevel::Warn,
-                    "[scroll_form_to_top] Không thấy scrollbar dọc → fallback keyboard");
+                    "[scroll_form_to_top] Scrollbar cache stale → invalidate + fallback keyboard");
+                self.scroll_top_keyboard(form);
+                return;
+            }
+        };
+        let tr = match get_rect(&thumb) {
+            Ok(r) => r,
+            Err(_) => {
+                *form.scroll_cache.borrow_mut() = None;
+                ui_log(LogLevel::Warn,
+                    "[scroll_form_to_top] Thumb cache stale → invalidate + fallback keyboard");
                 self.scroll_top_keyboard(form);
                 return;
             }
         };
 
-        // 2. Thumb = child KHÔNG phải Button của scrollbar
-        //    (các con khác là button Line up / Page up / Page down / Line down).
-        let thumb = form.uia.create_true_condition().ok()
-            .and_then(|c| sb_el.find_all(TreeScope::Children, &c).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .find(|c| c.get_control_type()
-                .map(|t| (t as i32) != (ControlType::Button as i32)).unwrap_or(false));
-
-        let thumb = match thumb {
-            Some(t) => t,
-            None => {
-                ui_log(LogLevel::Warn,
-                    "[scroll_form_to_top] Không thấy thumb → fallback keyboard");
-                self.scroll_top_keyboard(form);
-                return;
-            }
-        };
-
-        // 3. Nhấn giữ thumb tại tâm → kéo vượt lên trên đỉnh track (overshoot 40px
-        //    để chắc chắn clamp về min) → thả.
-        if let Ok(tr) = get_rect(&thumb) {
-            let cx = tr.x + tr.w / 2;
-            let cy = tr.center_y();
-            let target_y = sb_top - 40;
-            ui_log_info(format!(
-                "[scroll_form_to_top] Kéo thumb ({},{}) → y={}", cx, cy, target_y));
-            mouse_drag_abs(cx, cy, cx, target_y);
-            thread::sleep(Duration::from_millis(300));
-            // Patch 37.28: KHÔNG invalidate snapshot sau scroll — find_edit_after_label
-            // khớp TƯƠNG ĐỐI (label + edit cùng 1 frame snapshot, dịch cùng delta khi
-            // scroll) nên vẫn đúng; giữ snapshot để khỏi rebuild tốn ~8s.
-            ui_log_info("[scroll_form_to_top] Done — đã kéo thumb lên đỉnh");
-        } else {
-            ui_log(LogLevel::Warn,
-                "[scroll_form_to_top] Không lấy được rect thumb → fallback keyboard");
-            self.scroll_top_keyboard(form);
-        }
+        let cx = tr.x + tr.w / 2;
+        let cy = tr.center_y();
+        let target_y = sb_top - 40; // overshoot 40px để clamp về min
+        ui_log_info(format!(
+            "[scroll_form_to_top] Kéo thumb ({},{}) → y={}", cx, cy, target_y));
+        mouse_drag_abs(cx, cy, cx, target_y);
+        // Patch 37.63.47: 300→150ms. Drag xong form đã scroll ngay; 150ms đủ để
+        // VB6 commit WM_VSCROLL event.
+        thread::sleep(Duration::from_millis(150));
+        // Patch 37.28: giữ snapshot (khớp tương đối bất biến với scroll).
+        ui_log_info("[scroll_form_to_top] Done — đã kéo thumb lên đỉnh");
     }
 
     /// Patch 37.22: Fallback scroll lên đỉnh bằng keyboard (khi không thao tác được
     /// scrollbar). KHÔNG còn set_focus vào field để tránh bấm nhầm.
     fn scroll_top_keyboard(&self, form: &Locator) {
         use crate::models::ui_log_info;
-        ui_log_info("[scroll_top_keyboard] Ctrl+Home + Page Up × 10");
+        // Patch 37.63.46: Rút gọn. Trước: focus(100) + Ctrl+Home(150) + PgUp×10(600) +
+        // settle(200) = 1050ms. Giờ: focus(50) + Ctrl+Home(200) + PgUp×3(180) + settle(100)
+        // = 530ms. Ctrl+Home đã scroll về đỉnh, PgUp×10 dư thừa nhưng giữ ×3 phòng VB6 form
+        // có nested pane không bắt Ctrl+Home.
+        ui_log_info("[scroll_top_keyboard] Ctrl+Home + PgUp × 3 (fast)");
         let _ = form.focus_main();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
         let _ = send_ctrl_home();
-        thread::sleep(Duration::from_millis(150));
-        for _ in 0..10 {
-            let _ = send_key(VK_PRIOR);
-            thread::sleep(Duration::from_millis(60));
-        }
         thread::sleep(Duration::from_millis(200));
+        for _ in 0..3 {
+            let _ = send_key(VK_PRIOR);
+            thread::sleep(Duration::from_millis(40));
+        }
+        thread::sleep(Duration::from_millis(100));
         // Patch 37.28: giữ snapshot (khớp tương đối bất biến với scroll).
     }
 
@@ -1444,22 +1603,24 @@ impl EcusDriver {
         let label_cy = label_rect.center_y();
         let label_right = label_rect.x + label_rect.w;
 
-        // Scan all edits trong form
-        let edits = form.all_edits().ok()?;
-        let mut best: Option<(uiautomation::UIElement, i32, i32)> = None; // (el, x_dist, |y_diff|)
-        for e in edits {
-            let r = match get_rect(&e) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            // Y center phải gần với label (±15px) + X phải nằm bên phải label (offset < 300px)
+        // Patch 37.63.46: Dùng edits_with_rects (snapshot cache) thay vì all_edits +
+        // get_rect per element. Trước đây 100+ edit × 50ms UIA call = ~5s wasted.
+        // Giờ snapshot đã cache rect, filter in-memory ~0ms. Save ~4s per EXPORT invoice.
+        // Thêm EARLY EXIT: tìm được edit sát label (x_dist < 50 + y_diff < 5) → return
+        // ngay, không scan tiếp — STT edit luôn nằm sát phải label trong ECUS layout.
+        let edits = form.edits_with_rects().ok()?;
+        let mut best: Option<(uiautomation::UIElement, i32, i32)> = None;
+        for (r, e) in edits {
             let y_diff = (r.center_y() - label_cy).abs();
             if y_diff > 15 { continue; }
             let x_dist = r.x - label_right;
             if x_dist < -5 || x_dist > 300 { continue; }
-            // Edit phải có width hợp lý (STT edit thường 60-150px)
             if r.w < 30 || r.w > 250 { continue; }
-            // Chọn edit có x_dist nhỏ nhất (gần label nhất)
+            // Early exit: edit sát label → chắc chắn là STT, không cần scan tiếp
+            if x_dist < 50 && y_diff < 5 {
+                best = Some((e, x_dist, y_diff));
+                break;
+            }
             match best {
                 None => best = Some((e, x_dist, y_diff)),
                 Some((_, best_x, _)) if x_dist < best_x => best = Some((e, x_dist, y_diff)),
@@ -1571,8 +1732,18 @@ impl EcusDriver {
         let el = form.find_edit_after_label(label, n)?;
         let find_ms = t0.elapsed().as_millis();
         let t1 = std::time::Instant::now();
+        // Patch 37.63.45: Root cause "đôi lúc XK miss 1-2 field" — UIA set_focus có thể
+        // trả Ok nhưng OS focus chưa chuyển (VB6 đang busy xử lý KeyPress/validation
+        // của field trước). Khi ValuePattern.set_value chạy, nó set vào edit đúng (vì
+        // dùng reference `el`) NHƯNG VB6 LostFocus validation của field TRƯỚC fire LÚC
+        // DỊCH FOCUS → có thể clear/reject. Nếu OS focus chưa kịp chuyển sang `el` thì
+        // keystroke fallback cũng gõ nhầm chỗ.
+        //
+        // Fix: set_focus + settle dài hơn (80→140ms) để VB6 kịp xử lý LostFocus field
+        // trước, đồng thời chạm mouse (focus_edit_by_click) trong retry/fallback path.
+        // Trade-off: +60ms × 25 field × 5 invoice = +7.5s/JOB. Chấp nhận để tin cậy hơn.
         el.set_focus()?;
-        thread::sleep(Duration::from_millis(80)); // Patch 37.46: settle focus trước set_value
+        thread::sleep(Duration::from_millis(140)); // Patch 37.63.45: 80→140ms
 
         // Patch 37.58: Nếu ValuePattern fail (read-only, element stale, VB6 lock) →
         // KHÔNG bubble lỗi; invalidate snapshot + re-find + keyboard fallback.
@@ -1602,26 +1773,47 @@ impl EcusDriver {
                 return Err(anyhow!("Set field '{}' thất bại (cả ValuePattern + keyboard)", label));
             }
         } else {
-            // Patch 37.46: tăng settle 50→120ms để VB6 commit value chắc chắn.
-            thread::sleep(Duration::from_millis(120));
+            // Patch 37.63.45: tăng settle 120→180ms. VB6 commit value qua ValuePattern
+            // KHÔNG trigger KeyPress/Change event ngay; cần settle dài hơn để event fire
+            // và validation LostFocus (nếu có) kịp chạy. Verify phía dưới mới detect
+            // được "false success" khi VB6 đã clear field.
+            thread::sleep(Duration::from_millis(180));
 
             // Patch 37.46: Verify. Nếu field trống hoặc khác expected → retry bằng keyboard.
+            // Patch 37.63.45: NẾU verify fail, DOUBLE-CHECK với 1 re-read sau 100ms nữa
+            // (phòng VB6 vừa clear giữa 2 lần đọc). Nếu lần 2 vẫn fail → retry keyboard.
             let v_trim = value.trim();
             if !v_trim.is_empty() {
                 let current = Locator::get_value(&el).unwrap_or_default();
                 let c_trim = current.trim();
                 let matched = c_trim == v_trim || c_trim.contains(v_trim) || v_trim.contains(c_trim) && !c_trim.is_empty();
                 if !matched {
-                    ui_log(LogLevel::Warn, format!(
-                        "[field] '{}' VB6 false success: set='{}' read='{}' → retry keyboard",
-                        label, v_trim, c_trim));
-                    self.focus_edit_by_click(&el);
-                    let _ = send_ctrl_a();
-                    thread::sleep(Duration::from_millis(50));
-                    let _ = send_key(VK_DELETE);
-                    thread::sleep(Duration::from_millis(50));
-                    for ch in value.chars() { let _ = send_char(ch); }
-                    thread::sleep(Duration::from_millis(150));
+                    // Patch 37.63.45: Re-read sau 100ms để confirm VB6 đã validate xong
+                    thread::sleep(Duration::from_millis(100));
+                    let current2 = Locator::get_value(&el).unwrap_or_default();
+                    let c2_trim = current2.trim();
+                    let matched2 = c2_trim == v_trim || c2_trim.contains(v_trim) || v_trim.contains(c2_trim) && !c2_trim.is_empty();
+                    if !matched2 {
+                        ui_log(LogLevel::Warn, format!(
+                            "[field] '{}' VB6 false success: set='{}' read='{}' (confirmed after 100ms) → retry keyboard",
+                            label, v_trim, c2_trim));
+                        self.focus_edit_by_click(&el);
+                        let _ = send_ctrl_a();
+                        thread::sleep(Duration::from_millis(50));
+                        let _ = send_key(VK_DELETE);
+                        thread::sleep(Duration::from_millis(50));
+                        for ch in value.chars() { let _ = send_char(ch); }
+                        thread::sleep(Duration::from_millis(150));
+                        // Patch 37.63.45: verify sau keyboard retry
+                        let current3 = Locator::get_value(&el).unwrap_or_default();
+                        let c3_trim = current3.trim();
+                        let matched3 = c3_trim == v_trim || c3_trim.contains(v_trim) || v_trim.contains(c3_trim) && !c3_trim.is_empty();
+                        if !matched3 {
+                            ui_log(LogLevel::Error, format!(
+                                "[field] '{}' keyboard retry CŨNG fail: read='{}' — field có thể là dropdown có validation",
+                                label, c3_trim));
+                        }
+                    }
                 }
             }
         }
@@ -2259,7 +2451,10 @@ impl EcusDriver {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(250));
+            // Patch 37.63.45: 250→100ms. Popup "Đã nhập xong"/"Đã ghi xong" xuất hiện
+            // theo thời điểm GemBox parse xong (~15-20s), nhưng khi popup xuất hiện
+            // thì hiện ~instant → cần poll nhanh để click OK càng sớm càng tốt.
+            thread::sleep(Duration::from_millis(100));
         }
         false
     }
@@ -2380,10 +2575,15 @@ impl EcusDriver {
 
         ui_log_info("[import_hang/v268] Gửi F6");
         self.press_f6()?;
-        thread::sleep(Duration::from_millis(1200)); // Patch 37.47: 900→1200ms, đợi dialog mở
-
-        // Patch 37.51: Nếu popup xuất hiện NGAY SAU F6 (ví dụ xác nhận save), clear 1 lần nữa.
-        let _ = dialog::handle_all_popups(&self.uia, 1500);
+        // Patch 37.63.45/46: User confirm F6→dialog thường mất 2-3s (ECUS VB6 build modal).
+        // Poll 80ms × ~45 = max 3.6s, exit ngay khi dialog ready. Trước đây sleep 1200ms
+        // cứng (dialog chưa kịp mở 50% case) → retry path chạy thêm ~2s. Giờ 3.6s timeout
+        // bao phủ 95% case, không cần retry.
+        let dlg_opened_early = wait_attach("Nhập danh sách hàng từ file Excel", 3600).is_ok();
+        if !dlg_opened_early {
+            // Dialog chưa mở sau 3.6s → nhiều khả năng popup chặn F6; clear rồi retry
+            let _ = dialog::handle_all_popups(&self.uia, 500);
+        }
 
         // Patch 37.47: Retry F6 nếu dialog không mở (invoice trước có thể để lại
         // focus state xấu → F6 miss)
@@ -2415,15 +2615,19 @@ impl EcusDriver {
         if !self.click_choose_file_from_root(&["Chọn file EXCEL", "Chọn file Excel"], Some(VK_E), 8000) {
             return Err(anyhow!("Không click được nút 'Chọn file EXCEL...' (quét từ root 8s + Alt+E)"));
         }
-        thread::sleep(Duration::from_millis(1200));
+        // Patch 37.63.45: sleep(1200) → poll OS file dialog 80ms × ~40 = max 3s.
+        // Dialog Windows Open thường xuất hiện 200-500ms. Tiết kiệm ~800ms/invoice.
+        if wait_file_dialog_hwnd(3000).is_none() {
+            ui_log(LogLevel::Warn, "[import_hang/v268] OS file dialog không mở sau 3s — tiếp tục dùng type_file_path (có thể fail)");
+        }
 
         // OS file dialog: nhập đường dẫn (dùng chung helper, không phụ thuộc version ECUS)
         self.type_file_path_in_open_dialog(xlsx_path)?;
-        thread::sleep(Duration::from_millis(1300));
-
-        // Re-attach dialog
-        let dlg2 = Locator::attach("Nhập danh sách hàng từ file Excel")
-            .unwrap_or_else(|_| dlg);
+        // Patch 37.63.45: sleep(1300) → poll re-attach import dialog 80ms × ~25 = max 2s.
+        // Sau khi OS dialog đóng + VB6 load file list, import dialog sẵn sàng < 600ms.
+        // Tiết kiệm ~700ms/invoice.
+        let dlg2 = wait_attach("Nhập danh sách hàng từ file Excel", 2000)
+            .unwrap_or(dlg);
 
         // Patch 37.50: Sau khi OS file dialog đóng (type_file_path_in_open_dialog), focus
         // có thể vẫn trên nút "Chọn file EXCEL..." (nút được activate bởi Alt+E). Nếu gõ
@@ -2508,7 +2712,10 @@ impl EcusDriver {
         }
 
         // Patch 37.45: v268 popup "Đã nhập xong" có nút OK → click rồi mới đóng dialog.
-        thread::sleep(Duration::from_millis(2000));
+        // Patch 37.63.45: sleep(2000) → sleep(400) + handle_post_action_popup bản thân
+        // đã poll 100ms cho OK popup (xem wait_and_click_ok_popup). GemBox parse xlsx
+        // mất ~15-20s không giảm được, nhưng sleep cứng 2s trước khi poll là dư.
+        thread::sleep(Duration::from_millis(400));
         let _ = self.handle_post_action_popup(20_000)?;
 
         // Click "Đóng"
@@ -3714,15 +3921,26 @@ impl EcusDriver {
 }
 
 fn attach_form_with_retry(title_contains: &str) -> Result<Locator> {
+    // Patch 37.63.45: Trước đây sleep(500ms) × 10 = max 5s nhưng LUÔN sleep 500ms
+    // trước attempt đầu → form mở nhanh (300ms) vẫn phải chờ 500ms → lãng phí.
+    // Giờ poll 80ms × 100 = max 8s, exit ngay khi form sẵn sàng. Tiết kiệm ~400ms/invoice
+    // × 5 invoice = ~2s/JOB (×2 vì open_eda + open_ida mỗi khi switchFlow).
     let mut last_err: Option<anyhow::Error> = None;
-    for _ in 0..10 {
-        thread::sleep(Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + Duration::from_millis(8000);
+    // Attempt NGAY lập tức trước khi sleep — nếu form mở sẵn do action trước (vd. menu
+    // click xử lý trong < 80ms) thì return luôn.
+    match Locator::attach(title_contains) {
+        Ok(loc) => return Ok(loc),
+        Err(e) => last_err = Some(e),
+    }
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(80));
         match Locator::attach(title_contains) {
             Ok(loc) => return Ok(loc),
-            Err(e) => { last_err = Some(e); }
+            Err(e) => last_err = Some(e),
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("Không attach được form {} sau 5s", title_contains)))
+    Err(last_err.unwrap_or_else(|| anyhow!("Không attach được form {} sau 8s", title_contains)))
 }
 
 fn ensure_window_maximized(form: &Locator) -> Result<()> {
@@ -3734,7 +3952,9 @@ fn ensure_window_maximized(form: &Locator) -> Result<()> {
     unsafe {
         if !IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-            thread::sleep(Duration::from_millis(400));
+            // Patch 37.63.46: 400→150ms. SW_MAXIMIZE là OS call tức thì;
+            // 150ms đủ để WM_SIZE propagate + VB6 reflow layout basics.
+            thread::sleep(Duration::from_millis(150));
         }
     }
     Ok(())
