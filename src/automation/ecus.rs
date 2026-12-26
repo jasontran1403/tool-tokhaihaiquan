@@ -526,12 +526,26 @@ impl EcusDriver {
                 }
             }
 
-            self.set_field(form, "Phương thức thanh toán:", "TTR", 0)?;
+            // Patch 37.63.51 (Phase #7): 3 field dropdown IDA bị ECUS5 validate ô cam
+            // (log 16:36 user confirm). Cùng pattern với "Phân loại hình thức hóa đơn":
+            // VB6 dropdown có validation, ValuePattern set_value bị clear sau LostFocus.
+            // Fix: focus_click + keyboard type code + Tab trigger commit.
+            self.set_field_masked(form, "Phương thức thanh toán:", "TTR", 0)?;
+            self.press_tab()?;
+            thread::sleep(Duration::from_millis(150));
+
             self.set_field(form, "Mã phân loại giá hóa đơn:", "A", 0)?;
-            self.set_field(form, "Điều kiện giá hóa đơn:", &data.dieu_kien_gia, 0)?;
+
+            self.set_field_masked(form, "Điều kiện giá hóa đơn:", &data.dieu_kien_gia, 0)?;
+            self.press_tab()?;
+            thread::sleep(Duration::from_millis(150));
+
             // Patch 37.46: VB6 masked numeric field → dùng keyboard typing giống XK để tránh ValuePattern false success
             self.set_field_number_masked(form, "Tổng trị giá hóa đơn:", data.tong_tri_gia_hd)?;
-            self.set_field(form, "Mã đồng tiền của hóa đơn:", &data.ma_dong_tien_hd, 0)?;
+
+            self.set_field_masked(form, "Mã đồng tiền của hóa đơn:", &data.ma_dong_tien_hd, 0)?;
+            self.press_tab()?;
+            thread::sleep(Duration::from_millis(150));
 
             self.check_stopped()?;
 
