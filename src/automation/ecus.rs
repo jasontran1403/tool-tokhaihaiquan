@@ -569,8 +569,16 @@ impl EcusDriver {
             // "Bạn có muốn sửa tất cả các nguyên tệ trên dòng hàng của tờ khai theo
             // mã nguyên tệ hóa đơn không?" (Yes/No). User confirm: luôn YES.
             // DEFAULT_RULES đã thêm rule match "muốn sửa tất cả các nguyên tệ" → ClickYes.
-            // Nếu không handle, pipeline dừng ở field kế tiếp vì popup chặn focus.
-            let _ = dialog::handle_all_popups(&self.uia, 2_000);
+            // Patch 37.63.55 (Phase #11): Tăng timeout 2s → 5s. Popup có thể xuất hiện
+            // sau 2-3s (VB6 lookup mã nguyên tệ chậm). 2s đôi khi miss → popup chặn
+            // field kế tiếp. 5s đủ buffer. Nếu vẫn miss, retry 1 lần sau 500ms sleep.
+            let handled = dialog::handle_all_popups(&self.uia, 5_000)
+                .map(|v| !v.is_empty()).unwrap_or(false);
+            if !handled {
+                // Popup có thể trễ hơn — chờ thêm 500ms + retry
+                thread::sleep(Duration::from_millis(500));
+                let _ = dialog::handle_all_popups(&self.uia, 2_000);
+            }
 
             self.check_stopped()?;
 
