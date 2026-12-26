@@ -14,18 +14,57 @@ use uiautomation::controls::ControlType;
 use uiautomation::types::{TreeScope, UIProperty};
 use uiautomation::{UIAutomation, UIElement};
 
+// ═══════════════════════════════════════════════════════════════════════
+// Patch 37.63.48 (Phase #4): Thread-local cache chia sẻ qua invoice
+// ═══════════════════════════════════════════════════════════════════════
+// Trước đây mỗi lần `automation::run()` tạo EcusDriver + Locator mới → mọi cache
+// per-Locator (snapshot, scroll_cache) bị reset giữa 2 invoice dù form window
+// HWND không đổi. Kết quả: pay 3-4s UIA find_all cho MỖI invoice.
+//
+// Thread-local cache (sống qua lifetime thread worker) key theo HWND → survive
+// qua toàn bộ JOB. Chỉ bị xoá khi:
+//   - invalidate_snapshot() được gọi (switch_to_tab, fallback paths)
+//   - Form reference stale (form đóng/mở lại → HWND khác)
+thread_local! {
+    /// Scrollbar + thumb UIElement cache theo HWND form.
+    static SCROLL_CACHE_BY_HWND: RefCell<HashMap<isize, (UIElement, UIElement)>>
+        = RefCell::new(HashMap::new());
+    /// Patch 37.63.50 (Phase #6): FormSnapshot cache theo (HWND, tab_name).
+    /// Trước đây key chỉ HWND → switch_to_tab clear mất cache → invoice kế tiếp
+    /// rebuild snapshot 4s. Giờ cache per tab: TTC → cache[(H,TTC)], TTC2 →
+    /// cache[(H,TTC2)]. Quay lại TTC từ invoice sau → HIT cache cũ.
+    static SNAPSHOT_CACHE_BY_HWND_TAB: RefCell<HashMap<(isize, String), FormSnapshot>>
+        = RefCell::new(HashMap::new());
+}
+
+/// Patch 37.63.48: Lấy scrollbar + thumb đã cache cho HWND form.
+/// Trả None nếu chưa cache hoặc HWND=0 (không hợp lệ).
+pub fn get_cached_scroll(hwnd: isize) -> Option<(UIElement, UIElement)> {
+    if hwnd == 0 { return None; }
+    SCROLL_CACHE_BY_HWND.with(|c| c.borrow().get(&hwnd).cloned())
+}
+pub fn set_cached_scroll(hwnd: isize, pair: (UIElement, UIElement)) {
+    if hwnd == 0 { return; }
+    SCROLL_CACHE_BY_HWND.with(|c| { c.borrow_mut().insert(hwnd, pair); });
+}
+pub fn clear_cached_scroll(hwnd: isize) {
+    if hwnd == 0 { return; }
+    SCROLL_CACHE_BY_HWND.with(|c| { c.borrow_mut().remove(&hwnd); });
+}
+
 pub struct Locator {
     pub uia: UIAutomation,
     pub form: UIElement,
     cache: RefCell<HashMap<String, UIElement>>,
     /// Patch 37.26: Snapshot 1-lần của toàn bộ cây form để tránh quét lại UIA
     /// (find_all Descendants) cho MỖI field. Xem FormSnapshot + ensure_snapshot.
+    /// Patch 37.63.48: Giờ chỉ là L1 cache (per-Locator); L2 shared cache ở
+    /// thread_local SNAPSHOT_CACHE_BY_HWND_TAB.
     snapshot: RefCell<Option<FormSnapshot>>,
-    /// Patch 37.63.47: Cache (scrollbar, thumb) UIElement của form. Lần đầu scroll
-    /// tìm hết ~3-4s (UIA find_all Descendants); lần sau reuse reference → ~400ms.
-    /// Element references vẫn valid giữa các invoice vì form window không đổi.
-    /// Khi reference stale (form đóng/mở lại) → scroll_form_to_top sẽ invalidate.
-    pub scroll_cache: RefCell<Option<(UIElement, UIElement)>>,
+    /// Patch 37.63.50: Tab đang hiển thị — dùng làm 1 phần key của cache L2
+    /// (snapshot của tab A ≠ snapshot của tab B vì field khác nhau). Mặc định
+    /// "Thông tin chung" (tab đầu khi mở form). switch_to_tab update giá trị này.
+    current_tab: RefCell<String>,
 }
 
 /// Patch 37.26: Ảnh chụp các element của form tại 1 thời điểm.
@@ -34,6 +73,9 @@ pub struct Locator {
 /// Rect ở đây CHỈ dùng để so khớp TƯƠNG ĐỐI (label ↔ edit cùng hàng) nên dù form
 /// có auto-scroll đồng đều thì khớp vẫn đúng; thao tác click toạ độ luôn đọc
 /// get_bounding_rectangle() tươi trên element, không dùng rect cache này.
+/// Patch 37.63.48: Clone để share qua thread-local cache (UIElement::clone là
+/// COM AddRef ~0 cost).
+#[derive(Clone)]
 struct FormSnapshot {
     edits: Vec<(Rect, UIElement)>,
     named: Vec<(String, Rect, UIElement)>,
@@ -69,23 +111,73 @@ impl Locator {
             uia, form,
             cache: RefCell::new(HashMap::new()),
             snapshot: RefCell::new(None),
-            scroll_cache: RefCell::new(None),
+            current_tab: RefCell::new("Thông tin chung".to_string()),
         }
+    }
+
+    /// Patch 37.63.50: Update tab tag hiện tại — gọi từ switch_to_tab trong ecus.rs.
+    /// Tab tag là 1 phần key của SNAPSHOT_CACHE_BY_HWND_TAB: ensure_snapshot sẽ
+    /// lookup cache theo (HWND, current_tab), save snapshot mới dưới cùng key.
+    pub fn set_current_tab(&self, tab_name: &str) {
+        *self.current_tab.borrow_mut() = tab_name.to_string();
     }
 
     /// Patch 37.26: Xoá snapshot — gọi sau mỗi lần scroll form / đổi tab / TK Mới
     /// để lần tra field kế tiếp dựng lại ảnh chụp mới.
+    /// Patch 37.63.50 (Phase #6): CHỈ clear LOCAL (self.snapshot), KHÔNG clear
+    /// shared cache. Shared cache keyed theo (HWND, tab_name) — khi quay lại tab
+    /// cũ sẽ hit cache. Nếu snapshot stale thật sự (vd element reference bị kill),
+    /// L2 load → validate first edit fail → auto clear + rebuild.
+    /// Dùng cho switch_to_tab (trước clear cả shared → mất cache invoice sau).
     pub fn invalidate_snapshot(&self) {
         self.snapshot.borrow_mut().take();
     }
 
+    /// Patch 37.63.50: Clear CẢ local + shared cache cho (HWND, current_tab).
+    /// Dùng khi KNOW CHẮC cache stale: element ValuePattern fail, form reset manual.
+    /// Không dùng cho switch_to_tab (đó là flow bình thường, snapshot tab cũ còn giá trị).
+    pub fn invalidate_snapshot_full(&self) {
+        self.snapshot.borrow_mut().take();
+        if let Some(hwnd) = self.native_hwnd() {
+            let tab = self.current_tab.borrow().clone();
+            SNAPSHOT_CACHE_BY_HWND_TAB.with(|c| { c.borrow_mut().remove(&(hwnd, tab)); });
+        }
+    }
+
     /// Patch 37.26: Dựng snapshot nếu chưa có — chỉ quét UIA đúng 1 LẦN
     /// (find_all Descendants) thay vì mỗi field quét lại nhiều lần.
+    /// Patch 37.63.48/50: L2 cache key theo (HWND, current_tab). Tab A snapshot
+    /// không dùng được cho tab B (field khác), nhưng dùng được cho tab A ở invoice sau.
     fn ensure_snapshot(&self) -> Result<()> {
         let already = self.snapshot.borrow().is_some();
         if already {
             return Ok(());
         }
+
+        let hwnd = self.native_hwnd().unwrap_or(0);
+        let tab = self.current_tab.borrow().clone();
+
+        // L2 cache check (thread-local, per (HWND, tab), survives qua invoices)
+        if hwnd != 0 {
+            let cached = SNAPSHOT_CACHE_BY_HWND_TAB.with(|c|
+                c.borrow().get(&(hwnd, tab.clone())).cloned());
+            if let Some(snap) = cached {
+                // Validate nhẹ: edit đầu tiên còn alive? (stale → clear + rebuild)
+                let stale = snap.edits.first()
+                    .map(|(_, el)| el.get_bounding_rectangle().is_err())
+                    .unwrap_or(true);
+                if !stale {
+                    *self.snapshot.borrow_mut() = Some(snap);
+                    return Ok(());
+                }
+                // Stale → xoá shared cache cho (HWND, tab), build mới
+                SNAPSHOT_CACHE_BY_HWND_TAB.with(|c| {
+                    c.borrow_mut().remove(&(hwnd, tab.clone()));
+                });
+            }
+        }
+
+        // Build fresh
         let cond = self.uia.create_true_condition()?;
         let all = self.form.find_all(TreeScope::Descendants, &cond)
             .map_err(|e| anyhow!("ensure_snapshot find_all fail: {}", e))?;
@@ -94,7 +186,6 @@ impl Locator {
         let mut named = Vec::new();
         for el in all {
             let rect = match get_rect(&el) { Ok(r) => r, Err(_) => continue };
-            // Phân loại Edit (dùng as i32 để không phụ thuộc PartialEq của ControlType)
             if let Ok(ct) = el.get_control_type() {
                 if (ct as i32) == (ControlType::Edit as i32) {
                     edits.push((rect, el.clone()));
@@ -106,7 +197,14 @@ impl Locator {
                 }
             }
         }
-        *self.snapshot.borrow_mut() = Some(FormSnapshot { edits, named });
+        let snap = FormSnapshot { edits, named };
+        // Lưu vào L2 cache theo (HWND, tab)
+        if hwnd != 0 {
+            SNAPSHOT_CACHE_BY_HWND_TAB.with(|c| {
+                c.borrow_mut().insert((hwnd, tab), snap.clone());
+            });
+        }
+        *self.snapshot.borrow_mut() = Some(snap);
         Ok(())
     }
 

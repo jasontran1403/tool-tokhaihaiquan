@@ -174,17 +174,22 @@ impl EcusDriver {
         ui_log_info(format!("[prewarm/{}] Snapshot + scroll cache đã sẵn sàng", flow_tag));
     }
 
-    /// Patch 37.63.47: Pre-warm scrollbar + thumb cache của Locator để lần scroll
-    /// đầu tiên không bị 4s UIA find_all Descendants. Silent — ignore error (không
-    /// phải form nào cũng có scrollbar, vd form reused đã scroll ở top).
+    /// Patch 37.63.47/48: Pre-warm scrollbar + thumb cache (thread-local HWND-keyed)
+    /// để lần scroll đầu tiên của invoice không bị 4s UIA find_all Descendants.
+    /// Phase #4: Skip nếu HWND đã cached ở thread-local — invoice sau đến đây
+    /// prewarm trả về ngay (0ms).
     fn prewarm_scroll_cache(&self, form: &Locator, flow_tag: &str) {
         use crate::models::ui_log_info;
         use uiautomation::controls::ControlType;
         use uiautomation::types::{TreeScope, UIProperty};
         use uiautomation::variants::Variant;
+        use crate::automation::locator::{get_cached_scroll, set_cached_scroll};
 
-        // Nếu đã cached rồi (vd form reused) → skip
-        if form.scroll_cache.borrow().is_some() {
+        let hwnd = form.native_hwnd().unwrap_or(0);
+        // Nếu đã cache ở thread-local → skip (invoice sau trong cùng JOB)
+        if hwnd != 0 && get_cached_scroll(hwnd).is_some() {
+            ui_log_info(format!(
+                "[prewarm_scroll/{}] L2 cache đã HIT (hwnd={:#x}) — skip prewarm", flow_tag, hwnd));
             return;
         }
 
@@ -219,10 +224,10 @@ impl EcusDriver {
                 .find(|c| c.get_control_type()
                     .map(|t| (t as i32) != (ControlType::Button as i32)).unwrap_or(false));
             if let Some(t) = thumb_el {
-                *form.scroll_cache.borrow_mut() = Some((sb, t));
+                set_cached_scroll(hwnd, (sb, t));
                 ui_log_info(format!(
-                    "[prewarm_scroll/{}] Scrollbar + thumb cached trong {}ms",
-                    flow_tag, t0.elapsed().as_millis()));
+                    "[prewarm_scroll/{}] Scrollbar + thumb cached vào L2 (hwnd={:#x}) trong {}ms",
+                    flow_tag, hwnd, t0.elapsed().as_millis()));
             }
         }
     }
@@ -502,21 +507,16 @@ impl EcusDriver {
 
             // ── Nhóm 4: Hóa đơn thương mại ──
             progress("IDA: Hóa đơn thương mại", 86.0);
-            // Patch 37.63.45: "Phân loại hình thức hóa đơn:" là VB6 dropdown có
-            // validation (chỉ accept các code A/B/D trong list). ValuePattern
-            // set_value("A") trả OK giả nhưng VB6 LostFocus validate → clear vì
-            // không trigger KeyPress autocomplete chain. Phải mở dropdown + chọn
-            // list item "Hóa đơn thương mại" (hoặc gõ keyboard A + Enter) như
-            // user thao tác tay. set_dropdown_field đã có sẵn: Strategy 1 focus
-            // edit + keyboard type + Tab (trigger autocomplete), Strategy 2
-            // geometry click dropdown button + keyboard + Enter fallback.
-            // Mirror EXPORT L735 vẫn dùng set_field_masked (keyboard typing),
-            // nhưng IDA cần click dropdown chắc chắn hơn vì tab mới (TTC2) focus
-            // đôi khi chưa settle 100% khi vào field đầu tiên.
-            self.set_dropdown_field(form, "Phân loại hình thức hóa đơn:", "A")?;
-            // Patch 37.63.45: sau dropdown settle thêm 150ms trước field kế
-            // tránh ValuePattern set_value cho "Số hóa đơn:" bị đẩy vào dropdown.
-            thread::sleep(Duration::from_millis(150));
+            // Patch 37.63.50 (Phase #6): User confirm set_dropdown_field không chọn
+            // được dropdown này. Lý do: IDA autocomplete match theo TEXT HIỂN THỊ
+            // (vd "Hóa đơn thương mại"), không match theo CODE ('A'). Type 'A' →
+            // không khớp item nào → VB6 LostFocus clear. Type 'H' → match
+            // "Hóa đơn thương mại" → autocomplete select → underlying value 'A'.
+            // Flow đúng: focus_click input → type 'H' → Tab trigger commit.
+            // set_field_masked đã có focus_click + type keyboard, cần thêm Tab riêng.
+            self.set_field_masked(form, "Phân loại hình thức hóa đơn:", "H", 0)?;
+            self.press_tab()?;
+            thread::sleep(Duration::from_millis(200)); // settle autocomplete commit
             self.set_field(form, "Số hóa đơn:", &data.so_hoa_don, 0)?;
 
             // Ngày phát hành = ngày hóa đơn (SCI Ship Date, dd/MM/yyyy)
@@ -1112,8 +1112,10 @@ impl EcusDriver {
                 let _ = dialog::handle_all_popups(&self.uia, 2_000)?;
                 // Patch 37.63.46: Thay sleep(3000) cứng bằng poll Mã loại hình emptied.
                 // Form reset thường xong trong 500-1500ms; sleep 3s LUÔN dư ~1.5-2s/invoice.
-                // Snapshot cần invalidate (form content reset), ensure_snapshot rebuild 1 lần.
-                form.invalidate_snapshot();
+                // Patch 37.63.48 (Phase #4): BỎ invalidate_snapshot() ở đây — TK Mới chỉ
+                // reset VALUE của các edit, không thay đổi element references hoặc rect
+                // positions. Snapshot vẫn hoàn toàn valid; keep → tránh rebuild 3-4s per
+                // invoice (big win cho invoice 2-5 trong JOB).
                 let deadline = std::time::Instant::now() + Duration::from_millis(3500);
                 let mut reset_ok = false;
                 while std::time::Instant::now() < deadline {
@@ -1290,28 +1292,21 @@ impl EcusDriver {
         use uiautomation::controls::ControlType;
         use uiautomation::types::{TreeScope, UIProperty};
         use uiautomation::variants::Variant;
+        use crate::automation::locator::{get_cached_scroll, set_cached_scroll, clear_cached_scroll};
 
-        // Patch 37.63.47: User confirm Ctrl+Home KHÔNG scroll được form VB6 này — BẮT
-        // BUỘC drag scrollbar. Revert Phase #2 keyboard-first (phí ~800ms failed try).
-        //
-        // Bottleneck thật (log 06:45:07 scroll_form_to_top=4734ms):
-        //   - mouse_drag_abs ~300ms + sleep(300) = 600ms (phần "cầm scroll + kéo")
-        //   - 4000ms CÒN LẠI = UIA find_all(TreeScope::Descendants) để locate scrollbar
-        //     trên form có hàng trăm descendants.
-        // → Fix: CACHE scrollbar + thumb UIElement vào Locator sau lần đầu tìm thấy.
-        //   Scrollbar là element của form window (không đổi giữa invoice), reference
-        //   vẫn valid. Invocation sau chỉ gọi get_bounding_rectangle (~50ms) × 2 + drag
-        //   = ~400ms, tiết kiệm ~4s per invoice (×2 scroll per invoice = ~8s/invoice).
+        // Patch 37.63.48 (Phase #4): Cache scrollbar per-HWND qua THREAD-LOCAL (sống
+        // qua tất cả invoice trong JOB) thay vì per-Locator (chỉ 1 invoice).
+        // Lần đầu toàn JOB: tìm + cache ~3-4s.
+        // Mọi lần sau (cùng HWND): hit cache ~400ms (chỉ 2 get_rect + drag).
 
-        ui_log_info("[scroll_form_to_top] Lookup scrollbar (có cache)");
+        let hwnd = form.native_hwnd().unwrap_or(0);
+        let cached = get_cached_scroll(hwnd);
 
-        // Thử lấy từ cache trước
-        let cached = form.scroll_cache.borrow().clone();
         let (sb_el, thumb) = if let Some((s, t)) = cached {
-            ui_log_info("[scroll_form_to_top] ✓ Dùng scrollbar + thumb từ cache (fast path)");
+            ui_log_info("[scroll_form_to_top] ✓ L2 cache HIT (HWND thread-local)");
             (s, t)
         } else {
-            // Lần đầu: find scrollbar (chậm ~3-4s) rồi cache lại
+            // Lần đầu toàn thread: find scrollbar (~3-4s)
             ui_log_info("[scroll_form_to_top] Cache miss → UIA find scrollbar lần đầu");
             let scrollbars = form.uia
                 .create_property_condition(
@@ -1362,20 +1357,20 @@ impl EcusDriver {
                 }
             };
 
-            // Lưu vào cache cho lần sau
-            *form.scroll_cache.borrow_mut() = Some((sb.clone(), t.clone()));
-            ui_log_info("[scroll_form_to_top] ✓ Đã cache scrollbar + thumb — scroll lần sau sẽ fast");
+            // Lưu vào L2 cache (thread-local, HWND-keyed)
+            set_cached_scroll(hwnd, (sb.clone(), t.clone()));
+            ui_log_info(format!(
+                "[scroll_form_to_top] ✓ Đã cache scrollbar + thumb vào L2 (hwnd={:#x}) — invoice sau sẽ hit", hwnd));
             (sb, t)
         };
 
-        // Lấy rect tươi (thumb có thể đã di chuyển do scroll trước đó)
+        // Lấy rect tươi (thumb đã di chuyển sau scroll trước đó)
         let sb_top = match sb_el.get_bounding_rectangle() {
             Ok(r) => r.get_top(),
             Err(_) => {
-                // Element stale → invalidate cache + fallback
-                *form.scroll_cache.borrow_mut() = None;
+                clear_cached_scroll(hwnd);
                 ui_log(LogLevel::Warn,
-                    "[scroll_form_to_top] Scrollbar cache stale → invalidate + fallback keyboard");
+                    "[scroll_form_to_top] Scrollbar L2 stale → clear cache + fallback keyboard");
                 self.scroll_top_keyboard(form);
                 return;
             }
@@ -1383,9 +1378,9 @@ impl EcusDriver {
         let tr = match get_rect(&thumb) {
             Ok(r) => r,
             Err(_) => {
-                *form.scroll_cache.borrow_mut() = None;
+                clear_cached_scroll(hwnd);
                 ui_log(LogLevel::Warn,
-                    "[scroll_form_to_top] Thumb cache stale → invalidate + fallback keyboard");
+                    "[scroll_form_to_top] Thumb L2 stale → clear cache + fallback keyboard");
                 self.scroll_top_keyboard(form);
                 return;
             }
@@ -1751,7 +1746,7 @@ impl EcusDriver {
         if let Err(e) = set_result {
             ui_log(LogLevel::Warn, format!(
                 "[field] '{}' ValuePattern fail ({}), fallback keyboard", label, e));
-            form.invalidate_snapshot();
+            form.invalidate_snapshot_full(); // Patch 37.63.50: element stale → clear cả shared
             thread::sleep(Duration::from_millis(150));
             let el2 = form.find_edit_after_label(label, n)?;
             self.focus_edit_by_click(&el2);
@@ -2046,7 +2041,7 @@ impl EcusDriver {
             ui_log(LogLevel::Warn, format!(
                 "[field/section] [{}] '{}' ValuePattern fail ({}), fallback keyboard",
                 section, label, e));
-            form.invalidate_snapshot();
+            form.invalidate_snapshot_full(); // Patch 37.63.50: element stale → clear cả shared
             thread::sleep(Duration::from_millis(150));
             let el2 = form.find_edit_in_section(section, label, n)?;
             self.focus_edit_by_click(&el2);
@@ -2186,7 +2181,7 @@ impl EcusDriver {
 
             // Mỗi attempt sau attempt 0: invalidate snapshot + re-find element.
             let el_cur = if attempt > 0 {
-                form.invalidate_snapshot();
+                form.invalidate_snapshot_full(); // Patch 37.63.50: retry attempt → stale → clear cả shared
                 thread::sleep(Duration::from_millis(300));
                 form.find_edit_after_label(label, 0).unwrap_or_else(|_| el.clone())
             } else {
@@ -2282,7 +2277,7 @@ impl EcusDriver {
             Err(e) => {
                 ui_log(LogLevel::Warn, format!(
                     "[set_field_with_f2] '{}' ValuePattern fail ({}), fallback keyboard", label, e));
-                form.invalidate_snapshot();
+                form.invalidate_snapshot_full(); // Patch 37.63.50: element stale → clear cả shared
                 thread::sleep(Duration::from_millis(100));
                 let el3 = form.find_edit_after_label(label, 0).unwrap_or(el2);
                 self.focus_edit_by_click(&el3);
@@ -2330,7 +2325,12 @@ impl EcusDriver {
         timing::record_step("switch_to_tab", tab_name, StepKind::Action, act_ms, inv_r.is_ok(), "invoke");
         inv_r?;
         form.invalidate_cache();
-        form.invalidate_snapshot(); // Patch 37.27: đổi tab → control khác → rebuild snapshot
+        // Patch 37.63.50 (Phase #6): CHỈ clear local snapshot (invalidate_snapshot).
+        // KHÔNG clear shared cache nữa — shared cache keyed per (HWND, tab) sẽ giữ
+        // snapshot tab cũ dưới key cũ, snapshot tab mới sẽ build và save dưới key mới.
+        // Quay lại tab cũ ở invoice sau → HIT cache.
+        form.invalidate_snapshot();
+        form.set_current_tab(tab_name); // Patch 37.63.50: update tab tag cho L2 cache key
         Ok(())
     }
 
