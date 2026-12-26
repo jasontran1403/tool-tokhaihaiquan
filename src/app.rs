@@ -338,6 +338,159 @@ impl JobSession {
 
 /// Patch 37.63.17: log pipeline INTERNAL (từ worker thread) không nên hiện cho USER role,
 /// vì USER không xử lý pipeline — backend tự làm. Lọc theo prefix emoji + từ khóa.
+/// Patch 37.63.58 (Phase #14): Post-process notifications fetched từ REST
+/// `get_notifications` để fix 2 vấn đề backend:
+///  1. Title "AI đã trích xuất 0 hồ sơ" khi backend gửi total=0 → rewrite
+///     thành "AI đã trích xuất xong" (bỏ số 0 cho đỡ nhiễu).
+///  2. Nhiều noti batch_* cùng JOB (upload NK + XK → 2 batches riêng → 2 noti)
+///     → merge thành 1 noti với total = sum.
+/// Group window: notifs cùng notif_type trong cửa sổ 15s theo created_at.
+fn post_process_fetched_notifications(
+    items: Vec<crate::api_client::UserNotification>,
+) -> Vec<crate::api_client::UserNotification> {
+    use crate::api_client::UserNotification;
+    if items.len() <= 1 {
+        // Chỉ fix "0 hồ sơ" cho noti đơn
+        return items.into_iter().map(fix_zero_in_title).collect();
+    }
+    // Backend trả items theo created_at DESC (mới nhất đầu). Giữ thứ tự đó.
+    // Group: duyệt theo thứ tự, mỗi noti so với prev → nếu cùng notif_type
+    // (bất kỳ loại batch_*) và chênh lệch time < 15s → cùng group.
+    let mut out: Vec<UserNotification> = Vec::new();
+    for n in items.into_iter() {
+        let is_batch = matches!(n.notif_type.as_str(),
+            "batch_done" | "batch_warning" | "batch_error");
+        let mut merged = false;
+        if is_batch {
+            if let Some(last) = out.last_mut() {
+                let last_is_batch = matches!(last.notif_type.as_str(),
+                    "batch_done" | "batch_warning" | "batch_error");
+                if last_is_batch && notifs_within_window(last, &n, 15) {
+                    let (ls, le, lt) = parse_batch_counts(&last.title,
+                        &last.notif_type);
+                    let (ns, ne, nt) = parse_batch_counts(&n.title, &n.notif_type);
+                    let succ = ls + ns;
+                    let err  = le + ne;
+                    let total = (lt + nt).max(succ + err);
+                    rewrite_batch_notif(last, succ, err, total);
+                    merged = true;
+                }
+            }
+        }
+        if !merged {
+            out.push(fix_zero_in_title(n));
+        }
+    }
+    out
+}
+
+fn notifs_within_window(
+    a: &crate::api_client::UserNotification,
+    b: &crate::api_client::UserNotification,
+    secs: i64,
+) -> bool {
+    let ta = a.created_at.as_deref().and_then(parse_any_ts);
+    let tb = b.created_at.as_deref().and_then(parse_any_ts);
+    match (ta, tb) {
+        (Some(x), Some(y)) => (x - y).abs() <= secs,
+        _ => false,
+    }
+}
+
+fn parse_any_ts(s: &str) -> Option<i64> {
+    // ISO8601 UTC (backend) hoặc "YYYY-MM-DD HH:MM:SS" (local synthesized)
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc().timestamp());
+    }
+    None
+}
+
+fn rewrite_batch_notif(
+    n: &mut crate::api_client::UserNotification,
+    succ: i32, err: i32, total: i32,
+) {
+    let (nt, title, body) = if err == 0 {
+        ("batch_done".to_string(),
+         if total > 0 { format!("✅ Hoàn tất {} hồ sơ", total) }
+         else { "✅ AI đã trích xuất xong".to_string() },
+         "AI đã trích xuất xong (gộp các batch của JOB).".to_string())
+    } else if succ == 0 {
+        ("batch_error".to_string(),
+         if err > 0 { format!("❌ Thất bại {} hồ sơ", err) }
+         else { "❌ Có lỗi khi trích xuất".to_string() },
+         "Xem chi tiết lỗi trong ứng dụng.".to_string())
+    } else {
+        ("batch_warning".to_string(),
+         format!("⚠ Hoàn tất {}/{}", succ, total),
+         format!("Có {} lỗi, {} thành công.", err, succ))
+    };
+    n.notif_type = nt;
+    n.title = title;
+    n.body = Some(body);
+}
+
+/// Phase #14: khi ghép live noti + REST noti, có thể 1 JOB hiện ra 2 lần
+/// (live "✅ Hoàn tất 3" + REST "AI đã trích xuất 3"). Gộp các notifs liên
+/// tiếp nếu cùng nhóm batch_* và created_at trong 15s.
+fn dedupe_adjacent_notifs(
+    items: Vec<crate::api_client::UserNotification>,
+) -> Vec<crate::api_client::UserNotification> {
+    let mut out: Vec<crate::api_client::UserNotification> = Vec::new();
+    for n in items.into_iter() {
+        let is_batch = matches!(n.notif_type.as_str(),
+            "batch_done" | "batch_warning" | "batch_error");
+        let mut merged = false;
+        if is_batch {
+            if let Some(last) = out.last_mut() {
+                let last_is_batch = matches!(last.notif_type.as_str(),
+                    "batch_done" | "batch_warning" | "batch_error");
+                if last_is_batch && notifs_within_window(last, &n, 15) {
+                    let (ls, le, lt) = parse_batch_counts(&last.title,
+                        &last.notif_type);
+                    let (ns, ne, nt) = parse_batch_counts(&n.title, &n.notif_type);
+                    // Lấy max thay vì sum — vì REST+LIVE có thể cùng mô tả 1 batch
+                    // (không phải 2 batch khác nhau như NK+XK).
+                    // Heuristic: nếu 1 trong 2 số = 0 → dùng số kia (live thường
+                    // có số đúng, REST có 0). Nếu cả 2 đều > 0 và khác → sum.
+                    let succ = if ls == 0 { ns } else if ns == 0 { ls }
+                              else if ls == ns { ls } else { ls + ns };
+                    let err  = if le == 0 { ne } else if ne == 0 { le }
+                              else if le == ne { le } else { le + ne };
+                    let total_raw = if lt == 0 { nt } else if nt == 0 { lt }
+                                   else if lt == nt { lt } else { lt + nt };
+                    let total = total_raw.max(succ + err);
+                    rewrite_batch_notif(last, succ, err, total);
+                    merged = true;
+                }
+            }
+        }
+        if !merged {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn fix_zero_in_title(mut n: crate::api_client::UserNotification) -> crate::api_client::UserNotification {
+    // Fix các title backend hay gửi "0 hồ sơ":
+    //  - "AI đã trích xuất 0 hồ sơ" → "AI đã trích xuất xong"
+    //  - "✅ Hoàn tất 0 hồ sơ"       → "✅ AI đã trích xuất xong"
+    if n.title.contains("0 hồ sơ") {
+        // Thử lấy count thật từ parse — nếu vẫn 0 → drop số luôn
+        let (_s, _e, t) = parse_batch_counts(&n.title, &n.notif_type);
+        if t == 0 {
+            // Replace "0 hồ sơ" bằng "xong" cho đỡ vô nghĩa
+            n.title = n.title.replace("0 hồ sơ", "xong");
+            // Dọn khoảng trắng dư
+            n.title = n.title.replace("  ", " ").trim().to_string();
+        }
+    }
+    n
+}
+
 /// Patch 37.63.57 (Phase #13): Parse count từ title noti batch_* để merge
 /// nhiều noti cùng JOB. Format dự kiến:
 ///  - "✅ Hoàn tất N hồ sơ"  → (N, 0, N)
@@ -1353,7 +1506,24 @@ impl ToKhaiApp {
         match api.get_notifications(true) {
             Ok(resp) => {
                 let unread = resp.unread_count;
-                self.pending_notifications = Some(resp.items);
+                // Patch 37.63.58 (Phase #14): giữ lại các LIVE noti (id=-1) đã
+                // append từ WS event trước khi REPLACE với REST data, vì REST
+                // data có thể dùng title cũ "AI đã trích xuất 0 hồ sơ" (backend
+                // bug), còn live noti dùng title "✅ Hoàn tất N hồ sơ" (worker.rs
+                // tự format với N đúng).
+                let live_notifs: Vec<_> = self.pending_notifications.as_ref()
+                    .map(|v| v.iter().filter(|n| n.id == -1).cloned().collect())
+                    .unwrap_or_default();
+                // Post-process REST items → fix "0 hồ sơ" + merge NK+XK cùng JOB
+                let mut items = post_process_fetched_notifications(resp.items);
+                // Prepend live notifs (mới hơn) để user thấy TRƯỚC REST.
+                let mut combined = Vec::with_capacity(live_notifs.len() + items.len());
+                combined.extend(live_notifs);
+                combined.append(&mut items);
+                // Dedup theo (title, created_at window 5s) để tránh khi live noti
+                // + REST noti cùng JOB cùng xuất hiện.
+                let combined = dedupe_adjacent_notifs(combined);
+                self.pending_notifications = Some(combined);
                 if unread > 0 {
                     self.notification_popup_open = true;
                     self.push_log(LogLevel::Info, format!(
@@ -1612,14 +1782,41 @@ impl ToKhaiApp {
                     // Khi wave kế tiếp bắt đầu, worker sẽ overwrite overlay bằng dummy
                     // thật. Nếu không có wave kế → ActiveJobsChanged(empty) tới lần nữa
                     // sau trigger_next_ecus_wave kiểm tra hết → auto-stop clear sạch.
-                    if jobs.is_empty() && self.auto_mode == AutoMode::Running {
-                        let has_pending = self.rows_all.iter().any(|r|
-                            self.selected_ecus.contains(&r.id)
-                            && r.has_ai_data
-                            && r.cross_warning.is_none()
-                            && !r.status.is_processing()
-                            && !matches!(r.status, InvoiceStatus::Done | InvoiceStatus::Error));
-                        if has_pending {
+                    // Patch 37.63.58 (Phase #14): Mở rộng điều kiện Phase #12 — trước đây
+                    // chỉ check auto_mode == Running nhưng WORKER role dùng SCHEDULER chứ
+                    // không phải auto_mode → gap giữa wave XK → NK vẫn mất popup.
+                    // Giờ: giữ placeholder nếu BẤT KỲ 1 trong các signal này đang live:
+                    //   - auto_mode == Running (USER role)
+                    //   - scheduler_state == Running (WORKER role, scheduler đang scan)
+                    //   - current_session chưa notified_owner (JOB đang trong pipeline)
+                    //   - session.ids còn invoice chưa final (Ready / processing)
+                    let has_live_session = match self.current_session.as_ref() {
+                        Some(s) => !s.notified_owner && s.finished_at.is_none(),
+                        None => false,
+                    };
+                    let scheduler_running = matches!(self.scheduler_state,
+                        WorkerScheduler::Running | WorkerScheduler::Sleeping { .. });
+                    let auto_running = self.auto_mode == AutoMode::Running;
+                    let in_wave_gap = jobs.is_empty()
+                        && (auto_running || scheduler_running || has_live_session);
+                    if in_wave_gap {
+                        // Check còn invoice pending/processing không
+                        let has_pending_any = self.rows_all.iter().any(|r| {
+                            let is_live = r.has_ai_data
+                                && r.cross_warning.is_none()
+                                && !matches!(r.status,
+                                    InvoiceStatus::Done | InvoiceStatus::Error);
+                            // USER auto: lọc theo selected_ecus
+                            // WORKER scheduler / session: lọc theo session.ids
+                            if auto_running {
+                                self.selected_ecus.contains(&r.id) && is_live
+                            } else if let Some(s) = self.current_session.as_ref() {
+                                s.ids.contains(&r.id) && is_live
+                            } else {
+                                is_live
+                            }
+                        });
+                        if has_pending_any {
                             use crate::models::{ActiveJob, JobStage};
                             let placeholder = ActiveJob {
                                 invoice_no: String::new(),
