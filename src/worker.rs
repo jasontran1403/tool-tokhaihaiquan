@@ -898,7 +898,19 @@ fn batch_upload_phase_with_options(
                 v
             }
             FlowType::Import => {
-                build_import_files(&PathBuf::from(&inv.pdf_path), &inv.extra_files)
+                // Patch 37.63.49 (Phase #5 BUG FIX): Trước đây build_import_files chỉ gửi
+                // SCI pdf + extras (AWB + Notice) → xlsx HANG NHAP bị BỎ SÓT khỏi upload.
+                // Backend không có xlsx → WORKER download thiếu → inv.xlsx_path=None →
+                // Phase #1 báo "Thiếu xlsx HANG NHAP". Giống fix cho EXPORT ở comment L884.
+                // Mirror strategy EXPORT: nếu inv.xlsx_path có giá trị thì add vào files.
+                let mut v = build_import_files(&PathBuf::from(&inv.pdf_path), &inv.extra_files);
+                if let Some(xlsx) = inv.xlsx_path.as_ref().filter(|s| !s.is_empty()) {
+                    v.push(BatchFile {
+                        role: FileRole::Xlsx,
+                        path: PathBuf::from(xlsx),
+                    });
+                }
+                v
             }
         };
 
