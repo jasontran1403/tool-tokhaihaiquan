@@ -1307,7 +1307,13 @@ fn handle_ecus_stage(
                 }
             }
             match next_flow {
-                None => FinalAction::CloseForm,
+                // Patch 37.63.53 (Phase #9): Trước đây None → CloseForm → form đóng →
+                // HWND chết → cache miss → invoice kế tiếp (có thể ở JOB sau) pay 28s để
+                // mở form lại (log 16:55:08 open_eda=29s do CloseForm trước đó).
+                // Giờ: giữ form mở với NewDeclaration (TK Mới reset form trống). Invoice
+                // kế / JOB sau cùng flow → cache HWND HIT → open_eda ~100ms.
+                // User có thể đóng form thủ công khi hết ca làm.
+                None => FinalAction::NewDeclaration,
                 Some(nf) if nf == inv.flow => FinalAction::NewDeclaration,
                 Some(nf) => FinalAction::SwitchFlow(nf),
             }

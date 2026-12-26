@@ -534,7 +534,12 @@ impl EcusDriver {
             self.press_tab()?;
             thread::sleep(Duration::from_millis(150));
 
-            self.set_field(form, "Mã phân loại giá hóa đơn:", "A", 0)?;
+            // Patch 37.63.53 (Phase #9): User confirm "Mã phân loại giá hóa đơn" IDA
+            // cũng là dropdown có validation (giống 3 field kia). set_field ValuePattern
+            // "A" bị clear sau LostFocus. Fix: keyboard type + Tab.
+            self.set_field_masked(form, "Mã phân loại giá hóa đơn:", "A", 0)?;
+            self.press_tab()?;
+            thread::sleep(Duration::from_millis(150));
 
             self.set_field_masked(form, "Điều kiện giá hóa đơn:", &data.dieu_kien_gia, 0)?;
             self.press_tab()?;
