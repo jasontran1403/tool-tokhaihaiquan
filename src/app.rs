@@ -85,6 +85,13 @@ pub struct ToKhaiApp {
     // NK+XK → backend fire 2 events). Lưu timestamp + batch_id noti gần nhất
     // để UserNotificationLive handler merge nếu arrives < 5s.
     last_batch_notif_at: Option<std::time::Instant>,
+    // Patch 37.63.60 (Phase #16): Merge noti theo JOB — không theo time window.
+    // Khi upload JOB có NK+XK → backend fire 2 batch_done events (NK trước, XK
+    // sau). Tool KNOW tổng số invoice của JOB (session.ids.len()). Khi batch 1
+    // về (succ+err < expected) → ACCUMULATE, KHÔNG fire noti. Khi batch kế về
+    // đủ expected → fire 1 merged noti "✅ Hoàn tất N hồ sơ" (N = tổng JOB).
+    // Reset khi session mới được tạo hoặc notified_owner.
+    pending_batch_accum: Option<(i32, i32, i32)>,  // (succ, err, total)
     overlay: Arc<Mutex<OverlaySnapshot>>,
     sysmon: SysMon,
 
@@ -365,7 +372,10 @@ fn post_process_fetched_notifications(
             if let Some(last) = out.last_mut() {
                 let last_is_batch = matches!(last.notif_type.as_str(),
                     "batch_done" | "batch_warning" | "batch_error");
-                if last_is_batch && notifs_within_window(last, &n, 15) {
+                // Phase #15: nới window 15s → 300s (5 phút) vì backend fire
+                // NK batch done rồi XK batch done có thể cách nhau 30-60s+
+                // (AI process từng flow sequential).
+                if last_is_batch && notifs_within_window(last, &n, 300) {
                     let (ls, le, lt) = parse_batch_counts(&last.title,
                         &last.notif_type);
                     let (ns, ne, nt) = parse_batch_counts(&n.title, &n.notif_type);
@@ -447,7 +457,8 @@ fn dedupe_adjacent_notifs(
             if let Some(last) = out.last_mut() {
                 let last_is_batch = matches!(last.notif_type.as_str(),
                     "batch_done" | "batch_warning" | "batch_error");
-                if last_is_batch && notifs_within_window(last, &n, 15) {
+                // Phase #15: nới window 15s → 300s (cùng JOB nhưng NK+XK batch cách nhau)
+                if last_is_batch && notifs_within_window(last, &n, 300) {
                     let (ls, le, lt) = parse_batch_counts(&last.title,
                         &last.notif_type);
                     let (ns, ne, nt) = parse_batch_counts(&n.title, &n.notif_type);
@@ -613,6 +624,7 @@ impl ToKhaiApp {
             ecus_start_step: EcusStartStep::Full,
             toasts: Vec::new(),
             last_batch_notif_at: None,
+            pending_batch_accum: None,
             overlay,
             sysmon: SysMon::new(),
             last_theme: Some(dark_light::detect()),
@@ -1448,6 +1460,7 @@ impl ToKhaiApp {
         // Reset stop flag + create session với skip_ecus=false (chạy ECUS full).
         self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
         self.current_session = Some(JobSession::new(ids.clone(), false));
+        self.pending_batch_accum = None; // Phase #16: reset JOB-merge counter
         let _ = self.worker.cmd_tx.send(WorkerCmd::DownloadAndRunEcus(ids));
         self.selected_worker_force.clear();
     }
@@ -1800,18 +1813,26 @@ impl ToKhaiApp {
                     let in_wave_gap = jobs.is_empty()
                         && (auto_running || scheduler_running || has_live_session);
                     if in_wave_gap {
-                        // Check còn invoice pending/processing không
+                        // Patch 37.63.59 (Phase #15): check pending bằng session.ids
+                        // ƯU TIÊN hơn selected_ecus. Lý do: auto_tick ở app.rs
+                        // (line ~2653) REMOVE invoices khỏi selected_ecus NGAY khi
+                        // queue Process cmd. Giữa 2 wave, selected_ecus rỗng
+                        // → has_pending_any = false → placeholder không hiện.
+                        // Giải pháp: dùng session.ids (chưa bị xóa, còn đủ invoice
+                        // NK + XK của JOB) làm nguồn pending authoritative.
                         let has_pending_any = self.rows_all.iter().any(|r| {
                             let is_live = r.has_ai_data
                                 && r.cross_warning.is_none()
                                 && !matches!(r.status,
                                     InvoiceStatus::Done | InvoiceStatus::Error);
-                            // USER auto: lọc theo selected_ecus
-                            // WORKER scheduler / session: lọc theo session.ids
-                            if auto_running {
-                                self.selected_ecus.contains(&r.id) && is_live
-                            } else if let Some(s) = self.current_session.as_ref() {
+                            // Nếu có session đang live → dùng session.ids
+                            // (chứa tất cả invoice NK+XK của JOB hiện tại,
+                            //  không bị clear giữa wave)
+                            if let Some(s) = self.current_session.as_ref() {
                                 s.ids.contains(&r.id) && is_live
+                            } else if auto_running {
+                                // Fallback: nếu không có session nhưng auto đang chạy
+                                self.selected_ecus.contains(&r.id) && is_live
                             } else {
                                 is_live
                             }
@@ -1832,10 +1853,41 @@ impl ToKhaiApp {
                     }
                     // Khi worker chuyển từ Running → Idle
                     if was_running && self.worker_state == WorkerState::Idle {
-                        // Session chạy ECUS kết thúc → đánh dấu finished_at
-                        if let Some(s) = self.current_session.as_mut() {
-                            if !s.skip_ecus && s.finished_at.is_none() {
-                                s.finished_at = Some(std::time::Instant::now());
+                        // Patch 37.63.61 (Phase #17): CHỈ set finished_at khi TẤT CẢ
+                        // invoice của JOB đã final (Done/Error/Warning). Trước đây set
+                        // mỗi lần worker Idle giữa wave → UI show modal "JOB hoàn tất"
+                        // SỚM với stats 4/7, rồi tool mở lại ECUS5 làm tiếp wave XK →
+                        // user nhìn thấy JOB "xong" giả. Giờ: chỉ final khi hết wave.
+                        if let Some(s_ids) = self.current_session.as_ref()
+                            .map(|s| s.ids.clone())
+                        {
+                            let all_final = s_ids.iter().all(|id| {
+                                self.rows_all.iter().find(|r| r.id == *id)
+                                    .map(|r| matches!(r.status,
+                                        InvoiceStatus::Done
+                                        | InvoiceStatus::Error
+                                        | InvoiceStatus::Warning))
+                                    .unwrap_or(false)
+                            });
+                            if all_final {
+                                if let Some(s) = self.current_session.as_mut() {
+                                    if !s.skip_ecus && s.finished_at.is_none() {
+                                        s.finished_at = Some(std::time::Instant::now());
+                                    }
+                                }
+                            } else {
+                                // Giữa wave — log để debug
+                                let remaining = s_ids.iter().filter(|id| {
+                                    self.rows_all.iter().find(|r| r.id == **id)
+                                        .map(|r| !matches!(r.status,
+                                            InvoiceStatus::Done
+                                            | InvoiceStatus::Error
+                                            | InvoiceStatus::Warning))
+                                        .unwrap_or(false)
+                                }).count();
+                                self.push_log(LogLevel::Info, format!(
+                                    "⏳ Wave kết thúc nhưng JOB còn {}/{} invoice pending — chưa final",
+                                    remaining, s_ids.len()));
                             }
                         }
                         // Patch 37.20: Nếu đang auto mode → check còn invoice nào không.
@@ -2083,6 +2135,7 @@ impl ToKhaiApp {
                                         .map(|r| r.id).collect();
                                     self.current_session = Some(
                                         JobSession::new(live_ids, false));
+                                    self.pending_batch_accum = None; // Phase #16: reset JOB-merge counter
                                 }
                             }
                             self.trigger_next_ecus_wave();
@@ -2129,58 +2182,71 @@ impl ToKhaiApp {
                         self.sync_user_state_once();
                     }
 
-                    // Patch 37.63.57 (Phase #13): MERGE noti cùng JOB.
-                    // Nếu noti trước đó là batch_* và arrived < 5s → cộng dồn
-                    // total/succ/err vào top của list thay vì push noti mới.
-                    const MERGE_WINDOW: std::time::Duration =
-                        std::time::Duration::from_secs(5);
+                    // Patch 37.63.60 (Phase #16): MERGE THEO JOB — không theo time window.
+                    // Khi user upload JOB có NK+XK → backend split thành 2 batch request,
+                    // fire 2 job_done events. Tool KNOW tổng số invoice của JOB =
+                    // current_session.ids.len(). Accumulate counts cho đến khi đủ
+                    // expected → fire 1 noti; chưa đủ → suppress (chờ batch kế).
                     let is_batch = matches!(live.notif_type.as_str(),
                         "batch_done" | "batch_warning" | "batch_error");
-                    let can_merge = is_batch && self.last_batch_notif_at
-                        .map(|t| t.elapsed() < MERGE_WINDOW).unwrap_or(false);
+                    if is_batch {
+                        if let Some(session) = self.current_session.as_ref() {
+                            let expected = session.ids.len() as i32;
+                            let (ps, pe, pt) = self.pending_batch_accum.unwrap_or((0, 0, 0));
+                            let new_accum = (
+                                ps + live.succ,
+                                pe + live.err,
+                                pt + live.total,
+                            );
+                            let received = new_accum.0 + new_accum.1;
+                            self.pending_batch_accum = Some(new_accum);
 
-                    if can_merge {
-                        if let Some(list) = self.pending_notifications.as_mut() {
-                            if let Some(top) = list.first_mut() {
-                                // Parse "✅ Hoàn tất N hồ sơ" hoặc "⚠ Hoàn tất
-                                // s/t" từ title cũ, cộng dồn với live.
-                                let (prev_succ, prev_err, prev_total) =
-                                    parse_batch_counts(&top.title, &top.notif_type);
-                                let new_succ = prev_succ + live.succ;
-                                let new_err  = prev_err  + live.err;
-                                let new_total = prev_total + live.total;
-                                let (nt, title, body) = if new_err == 0 {
-                                    ("batch_done".to_string(),
-                                     format!("✅ Hoàn tất {} hồ sơ", new_total),
-                                     "AI đã trích xuất xong (NK + XK).".to_string())
-                                } else if new_succ == 0 {
-                                    ("batch_error".to_string(),
-                                     format!("❌ Thất bại {} hồ sơ", new_err),
-                                     "Xem chi tiết lỗi trong ứng dụng.".to_string())
-                                } else {
-                                    ("batch_warning".to_string(),
-                                     format!("⚠ Hoàn tất {}/{}", new_succ, new_total),
-                                     format!("Có {} lỗi, {} thành công.",
-                                             new_err, new_succ))
-                                };
-                                top.notif_type = nt;
-                                top.title = title.clone();
-                                top.body = Some(body);
-                                top.created_at = Some(chrono::Local::now()
-                                    .format("%Y-%m-%d %H:%M:%S").to_string());
-                                self.last_batch_notif_at = Some(
-                                    std::time::Instant::now());
-                                // Thay toast top (nếu còn) thành title merged
-                                if let Some(last) = self.toasts.last_mut() {
-                                    last.1 = title.clone();
-                                    last.0 = std::time::Instant::now();
-                                } else {
-                                    self.flash(title.clone(),
-                                        egui::Color32::from_rgb(90, 180, 110));
-                                }
+                            if received < expected {
+                                // Chưa đủ invoice của JOB → suppress noti, chờ batch kế
+                                self.push_log(LogLevel::Info, format!(
+                                    "⏳ JOB: {}/{} hồ sơ đã trích xuất, chờ batch kế",
+                                    received, expected));
                                 return;
                             }
+                            // Đủ expected → fire 1 merged noti với tổng
+                            let (succ, err, total) = new_accum;
+                            let (nt, title, body) = if err == 0 {
+                                ("batch_done".to_string(),
+                                 format!("✅ Hoàn tất {} hồ sơ", total),
+                                 format!("AI đã trích xuất xong {} hồ sơ của JOB.", total))
+                            } else if succ == 0 {
+                                ("batch_error".to_string(),
+                                 format!("❌ Thất bại {} hồ sơ", err),
+                                 "Xem chi tiết lỗi trong ứng dụng.".to_string())
+                            } else {
+                                ("batch_warning".to_string(),
+                                 format!("⚠ Hoàn tất {}/{}", succ, total),
+                                 format!("Có {} lỗi, {} thành công.", err, succ))
+                            };
+                            // Reset accum cho JOB kế tiếp
+                            self.pending_batch_accum = None;
+                            let synthesized = crate::api_client::UserNotification {
+                                id: -1,
+                                notif_type: nt,
+                                title: title.clone(),
+                                body: Some(body),
+                                payload_json: live.batch_id
+                                    .map(|b| format!("{{\"batch_id\":{}}}", b)),
+                                created_at: Some(chrono::Local::now()
+                                    .format("%Y-%m-%d %H:%M:%S").to_string()),
+                                read_at: None,
+                            };
+                            if let Some(list) = self.pending_notifications.as_mut() {
+                                list.insert(0, synthesized);
+                            } else {
+                                self.pending_notifications = Some(vec![synthesized]);
+                            }
+                            self.last_batch_notif_at = Some(std::time::Instant::now());
+                            self.flash(title, egui::Color32::from_rgb(90, 180, 110));
+                            self.notification_popup_open = true;
+                            return;
                         }
+                        // Không có session → fallthrough: fire noti như cũ
                     }
 
                     // Convert UserNotifLive → api_client::UserNotification shape để
@@ -2376,6 +2442,7 @@ impl ToKhaiApp {
         self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
         // Mở session hiển thị modal tiến trình
         self.current_session = Some(JobSession::new(selected_ids.clone(), self.skip_ecus));
+        self.pending_batch_accum = None; // Phase #16: reset JOB-merge counter
         // Bỏ chọn checkbox sau khi đã submit (invoice đang được xử lý)
         for id in &selected_ids {
             self.selected_ai.remove(id);
@@ -2649,6 +2716,7 @@ impl ToKhaiApp {
         self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
         // Mở session hiển thị modal tiến trình Auto (false = không skip_ecus)
         self.current_session = Some(JobSession::new(ids.clone(), false));
+        self.pending_batch_accum = None; // Phase #16: reset JOB-merge counter
         // Bỏ chọn checkbox Tờ khai sau khi đã queue
         for id in &ids {
             self.selected_ecus.remove(id);
