@@ -546,6 +546,12 @@ impl EcusDriver {
             self.set_field_masked(form, "Mã đồng tiền của hóa đơn:", &data.ma_dong_tien_hd, 0)?;
             self.press_tab()?;
             thread::sleep(Duration::from_millis(150));
+            // Patch 37.63.52 (Phase #8): Sau khi set Mã đồng tiền IDA, VB6 hiện popup
+            // "Bạn có muốn sửa tất cả các nguyên tệ trên dòng hàng của tờ khai theo
+            // mã nguyên tệ hóa đơn không?" (Yes/No). User confirm: luôn YES.
+            // DEFAULT_RULES đã thêm rule match "muốn sửa tất cả các nguyên tệ" → ClickYes.
+            // Nếu không handle, pipeline dừng ở field kế tiếp vì popup chặn focus.
+            let _ = dialog::handle_all_popups(&self.uia, 2_000);
 
             self.check_stopped()?;
 

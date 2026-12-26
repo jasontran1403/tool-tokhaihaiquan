@@ -64,6 +64,11 @@ pub const DEFAULT_RULES: &[PopupRule] = &[
     // ClickOk để đóng popup; pipeline sẽ raise error tiếp theo (is_validation_error logic).
     PopupRule { keyword: "chưa nhập hàng đầu chứa dữ liệu", action: PopupAction::ClickOk, note: "Validation error — header row chưa được set" },
     PopupRule { keyword: "chưa nhập hàng đầu", action: PopupAction::ClickOk, note: "Validation error — header row chưa set (fallback match)" },
+    // Patch 37.63.52 (Phase #8): Popup IDA khi set Mã đồng tiền của hóa đơn — VB6 hỏi
+    // có sync tất cả nguyên tệ ở dòng hàng theo mã mới không. User confirm: luôn YES
+    // (muốn sync — nếu không, tool dừng/lỗi + tool manual phải can thiệp).
+    PopupRule { keyword: "muốn sửa tất cả các nguyên tệ", action: PopupAction::ClickYes, note: "Sync nguyên tệ dòng hàng theo mã hóa đơn (IDA)" },
+    PopupRule { keyword: "nguyên tệ trên dòng hàng", action: PopupAction::ClickYes, note: "Sync nguyên tệ (fallback match)" },
 ];
 
 #[derive(Debug, Clone)]

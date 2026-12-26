@@ -1399,6 +1399,17 @@ fn handle_ecus_stage(
                 }
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
                     message: format!("❌ {} lỗi ECUS: {}", inv.invoice_no, err_msg) });
+                // Patch 37.63.52 (Phase #8): User confirm — khi 1 invoice lỗi thì
+                // DỪNG TOÀN JOB, không tự động chạy invoice kế tiếp. Lý do: lỗi
+                // thường cần user can thiệp thủ công (data xlsx sai, popup lạ…).
+                // Nếu auto chạy tiếp, form có thể còn dirty state → lỗi dây chuyền
+                // như log 16:50-16:58 (ERR liên tiếp: open_eda fail "Không tìm thấy form").
+                // Set stopped=true → check_stopped() trong các invoice sau sẽ fail
+                // ngay → pipeline dừng sạch. User reset trạng thái + Bắt đầu lại.
+                stopped.store(true, Ordering::SeqCst);
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: "⏸ DỪNG JOB — invoice lỗi, user cần can thiệp thủ công trước khi retry".to_string() });
+                break; // thoát loop invoices
             }
         }
     }
