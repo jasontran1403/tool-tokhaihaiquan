@@ -246,7 +246,10 @@ fn run_loop(
                     if matched_owner_for_notif.is_some() && ev.event == "job_done" {
                         let succ = ev.succeeded.unwrap_or(0);
                         let err = ev.errored.unwrap_or(0);
-                        let total = ev.total.unwrap_or(0);
+                        let total_raw = ev.total.unwrap_or(0);
+                        // Phase #13 fix "0 hồ sơ": backend đôi khi gửi total=0 cho batch
+                        // chỉ có XK hoặc chỉ có NK → fallback dùng succ+err.
+                        let total = if total_raw <= 0 { succ + err } else { total_raw };
                         let (nt, title, body) = if err == 0 {
                             ("batch_done".to_string(),
                              format!("✅ Hoàn tất {} hồ sơ", total),
@@ -266,6 +269,10 @@ fn run_loop(
                                 title,
                                 body,
                                 batch_id: ev.batch_id,
+                                // Phase #13: carry raw totals cho app.rs merge NK+XK
+                                total,
+                                succ,
+                                err,
                             }
                         ));
                     }
@@ -1311,13 +1318,12 @@ fn handle_ecus_stage(
                 }
             }
             match next_flow {
-                // Patch 37.63.53 (Phase #9): Trước đây None → CloseForm → form đóng →
-                // HWND chết → cache miss → invoice kế tiếp (có thể ở JOB sau) pay 28s để
-                // mở form lại (log 16:55:08 open_eda=29s do CloseForm trước đó).
-                // Giờ: giữ form mở với NewDeclaration (TK Mới reset form trống). Invoice
-                // kế / JOB sau cùng flow → cache HWND HIT → open_eda ~100ms.
-                // User có thể đóng form thủ công khi hết ca làm.
-                None => FinalAction::NewDeclaration,
+                // Patch 37.63.57 (Phase #13): Revert về CloseForm khi KHÔNG còn invoice
+                // nào trong batch. User feedback: tạo xong tất cả XK rồi, form EDA KHÔNG
+                // đóng → form rỗng vẫn còn trên màn hình giữa các JOB → UX khó chịu.
+                // Trade-off: next JOB open_eda sẽ pay ~22s để build form mới.
+                // Phase #9 ưu tiên tốc độ, Phase #13 ưu tiên UX: khi JOB xong là đóng form sạch.
+                None => FinalAction::CloseForm,
                 Some(nf) if nf == inv.flow => FinalAction::NewDeclaration,
                 Some(nf) => FinalAction::SwitchFlow(nf),
             }

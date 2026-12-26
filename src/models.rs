@@ -542,6 +542,12 @@ pub struct UserNotifLive {
     pub title: String,
     pub body: String,
     pub batch_id: Option<i64>,
+    // Patch 37.63.57 (Phase #13): carry raw counts để app.rs có thể merge
+    // nhiều noti job_done của cùng JOB (upload NK+XK → backend fire 2 events)
+    // thành 1 noti duy nhất "✅ Hoàn tất N hồ sơ".
+    pub total: i32,
+    pub succ: i32,
+    pub err: i32,
 }
 
 #[derive(Debug, Clone)]

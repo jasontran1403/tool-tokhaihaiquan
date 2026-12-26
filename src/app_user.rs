@@ -219,24 +219,49 @@ fn render_processing_blocked_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 /// Patch 37.63: Popup hiển thị notifications chưa đọc khi user mở app / login.
 fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
     if !app.notification_popup_open { return; }
-    let items = match &app.pending_notifications {
-        Some(v) if !v.is_empty() => v.clone(),
-        _ => {
-            app.notification_popup_open = false;
-            return;
-        }
-    };
+    // Patch 37.63.57 (Phase #13): cho phép mở popup kể cả khi list rỗng
+    // (user click 🔔 toolbar → thấy "Không có thông báo").
+    let items: Vec<_> = app.pending_notifications.clone().unwrap_or_default();
+    let is_empty = items.is_empty();
 
     let mut dismiss = false;
-    egui::Window::new("🔔 Thông báo mới")
+    let mut close_only = false;
+    egui::Window::new("🔔 Thông báo")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .default_width(560.0)
         .show(ctx, |ui| {
-            ui.heading(format!("Bạn có {} thông báo chưa đọc", items.len()));
+            if is_empty {
+                ui.add_space(20.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("🔕").size(48.0).color(Color32::GRAY));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Không có thông báo nào")
+                        .size(16.0).color(Color32::GRAY));
+                });
+                ui.add_space(20.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(14.0)
+                                .color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(90, 100, 120))
+                                .rounding(6.0))
+                            .clicked()
+                        {
+                            close_only = true;
+                        }
+                    });
+                });
+                return;
+            }
+
+            ui.heading(format!("Bạn có {} thông báo", items.len()));
             ui.separator();
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            // Patch 37.63.57 (Phase #13): max_height 420 (was 360) — hiển thị
+            // thêm 1-2 noti trước khi phải scroll.
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 for (i, n) in items.iter().enumerate() {
                     if i > 0 { ui.separator(); }
                     ui.horizontal(|ui| {
@@ -274,12 +299,24 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
                     {
                         dismiss = true;
                     }
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(13.0)
+                            .color(Color32::WHITE))
+                            .fill(Color32::from_rgb(90, 100, 120))
+                            .rounding(6.0))
+                        .clicked()
+                    {
+                        close_only = true;
+                    }
                 });
             });
         });
 
     if dismiss {
         app.dismiss_notification_popup();
+    } else if close_only {
+        // Đóng popup nhưng giữ nguyên list (user có thể mở lại qua nút 🔔).
+        app.notification_popup_open = false;
     }
 }
 
@@ -327,6 +364,33 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             ui.separator();
             // Filter + Search
             app.ui_filter_search(ui);
+            // Patch 37.63.57 (Phase #13): nút 🔔 noti bên TRÁI nút Filter (trong
+            // right_to_left layout, cái sau nằm trái cái trước). Badge số noti chưa
+            // đọc. Click → mở popup noti thủ công.
+            ui.separator();
+            let n_notif = app.pending_notifications_count();
+            let (bell_label, bell_fill) = if n_notif > 0 {
+                (format!("🔔 {}", n_notif),
+                 Color32::from_rgb(230, 140, 60))
+            } else {
+                ("🔔".to_string(),
+                 Color32::from_rgb(70, 80, 100))
+            };
+            let bell_btn = egui::Button::new(RichText::new(bell_label)
+                    .size(12.5).color(Color32::WHITE).strong())
+                .fill(bell_fill)
+                .min_size(egui::vec2(if n_notif > 0 { 60.0 } else { 44.0 }, BTN_HEIGHT))
+                .rounding(4.0);
+            if ui.add(bell_btn)
+                .on_hover_text(if n_notif > 0 {
+                    format!("Xem {} thông báo", n_notif)
+                } else {
+                    "Xem thông báo (trống)".to_string()
+                })
+                .clicked()
+            {
+                app.open_notification_popup();
+            }
         });
     });
 }

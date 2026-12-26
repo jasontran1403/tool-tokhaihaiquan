@@ -78,7 +78,13 @@ pub struct ToKhaiApp {
     /// Patch 37.12: Bắt đầu automation từ step nào (mặc định = Full)
     ecus_start_step: EcusStartStep,
 
-    toast: Option<(std::time::Instant, String, Color32)>,
+    // Patch 37.63.57 (Phase #13): Multi-toast stack — hiển thị đồng thời tối
+    // đa 5 toast, mới ở trên, cũ đẩy xuống dưới, mỗi toast tự fade sau 4s.
+    toasts: Vec<(std::time::Instant, String, Color32)>,
+    // Patch 37.63.57 (Phase #13): Merge job_done noti của cùng JOB (upload
+    // NK+XK → backend fire 2 events). Lưu timestamp + batch_id noti gần nhất
+    // để UserNotificationLive handler merge nếu arrives < 5s.
+    last_batch_notif_at: Option<std::time::Instant>,
     overlay: Arc<Mutex<OverlaySnapshot>>,
     sysmon: SysMon,
 
@@ -332,6 +338,51 @@ impl JobSession {
 
 /// Patch 37.63.17: log pipeline INTERNAL (từ worker thread) không nên hiện cho USER role,
 /// vì USER không xử lý pipeline — backend tự làm. Lọc theo prefix emoji + từ khóa.
+/// Patch 37.63.57 (Phase #13): Parse count từ title noti batch_* để merge
+/// nhiều noti cùng JOB. Format dự kiến:
+///  - "✅ Hoàn tất N hồ sơ"  → (N, 0, N)
+///  - "⚠ Hoàn tất S/T"       → (S, T-S, T)
+///  - "❌ Thất bại E hồ sơ"  → (0, E, E)
+/// Fallback: (0, 0, 0) nếu parse fail.
+fn parse_batch_counts(title: &str, notif_type: &str) -> (i32, i32, i32) {
+    // Hàm helper: extract tất cả cụm digit
+    fn extract_nums(s: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for c in s.chars() {
+            if c.is_ascii_digit() {
+                cur.push(c);
+            } else if !cur.is_empty() {
+                if let Ok(n) = cur.parse::<i32>() { out.push(n); }
+                cur.clear();
+            }
+        }
+        if !cur.is_empty() {
+            if let Ok(n) = cur.parse::<i32>() { out.push(n); }
+        }
+        out
+    }
+    let nums = extract_nums(title);
+    match notif_type {
+        "batch_done" => {
+            // "Hoàn tất N hồ sơ" → N succ, 0 err, N total
+            let n = nums.first().copied().unwrap_or(0);
+            (n, 0, n)
+        }
+        "batch_error" => {
+            let n = nums.first().copied().unwrap_or(0);
+            (0, n, n)
+        }
+        "batch_warning" => {
+            // "Hoàn tất S/T" → S succ, T-S err, T total
+            let s = nums.first().copied().unwrap_or(0);
+            let t = nums.get(1).copied().unwrap_or(s);
+            (s, (t - s).max(0), t)
+        }
+        _ => (0, 0, 0),
+    }
+}
+
 fn is_internal_pipeline_log(msg: &str) -> bool {
     // Các prefix emoji/từ khóa của log pipeline nội bộ
     const INTERNAL_PREFIXES: &[&str] = &[
@@ -407,7 +458,8 @@ impl ToKhaiApp {
             view_data_dialog: None,
             skip_ecus: true, // mặc định bật: test AI trước, không chạy ECUS
             ecus_start_step: EcusStartStep::Full,
-            toast: None,
+            toasts: Vec::new(),
+            last_batch_notif_at: None,
             overlay,
             sysmon: SysMon::new(),
             last_theme: Some(dark_light::detect()),
@@ -603,7 +655,15 @@ impl ToKhaiApp {
     }
 
     pub fn flash(&mut self, msg: impl Into<String>, color: Color32) {
-        self.toast = Some((std::time::Instant::now(), msg.into(), color));
+        // Patch 37.63.57 (Phase #13): push vào stack, cap 5 toast cùng lúc;
+        // nếu stack full → drop toast cũ nhất.
+        let entry = (std::time::Instant::now(), msg.into(), color);
+        self.toasts.push(entry);
+        const MAX_TOASTS: usize = 5;
+        if self.toasts.len() > MAX_TOASTS {
+            let drain_n = self.toasts.len() - MAX_TOASTS;
+            self.toasts.drain(..drain_n);
+        }
     }
 
     // ───── Patch 37.63: helpers cho app_user / app_worker ─────
@@ -1542,7 +1602,37 @@ impl ToKhaiApp {
                     } else {
                         WorkerState::Running
                     };
-                    self.active_jobs = jobs;
+                    self.active_jobs = jobs.clone();
+
+                    // Patch 37.63.56 (Phase #12): Khi wave kết thúc (jobs rỗng) nhưng
+                    // auto mode còn invoice pending (wave kế tiếp sắp trigger), restore
+                    // overlay với placeholder "⏳ Chuyển wave..." để popup KHÔNG flash
+                    // biến mất ở gap chuyển wave (user quan sát: tạo xong XK → chuyển NK
+                    // thì popup tiến trình mất luôn dù vẫn đang chạy).
+                    // Khi wave kế tiếp bắt đầu, worker sẽ overwrite overlay bằng dummy
+                    // thật. Nếu không có wave kế → ActiveJobsChanged(empty) tới lần nữa
+                    // sau trigger_next_ecus_wave kiểm tra hết → auto-stop clear sạch.
+                    if jobs.is_empty() && self.auto_mode == AutoMode::Running {
+                        let has_pending = self.rows_all.iter().any(|r|
+                            self.selected_ecus.contains(&r.id)
+                            && r.has_ai_data
+                            && r.cross_warning.is_none()
+                            && !r.status.is_processing()
+                            && !matches!(r.status, InvoiceStatus::Done | InvoiceStatus::Error));
+                        if has_pending {
+                            use crate::models::{ActiveJob, JobStage};
+                            let placeholder = ActiveJob {
+                                invoice_no: String::new(),
+                                stage: JobStage::EcusAutomation,
+                                progress_pct: None,
+                                message: Some("⏳ Chuyển wave kế tiếp...".into()),
+                            };
+                            self.overlay.lock().active_jobs = vec![placeholder.clone()];
+                            // Keep worker_state = Running để UI không chuyển sang Idle giữa wave
+                            self.worker_state = WorkerState::Running;
+                            self.active_jobs = vec![placeholder];
+                        }
+                    }
                     // Khi worker chuyển từ Running → Idle
                     if was_running && self.worker_state == WorkerState::Idle {
                         // Session chạy ECUS kết thúc → đánh dấu finished_at
@@ -1841,6 +1931,61 @@ impl ToKhaiApp {
                     if self.ui_role == UiRole::User {
                         self.sync_user_state_once();
                     }
+
+                    // Patch 37.63.57 (Phase #13): MERGE noti cùng JOB.
+                    // Nếu noti trước đó là batch_* và arrived < 5s → cộng dồn
+                    // total/succ/err vào top của list thay vì push noti mới.
+                    const MERGE_WINDOW: std::time::Duration =
+                        std::time::Duration::from_secs(5);
+                    let is_batch = matches!(live.notif_type.as_str(),
+                        "batch_done" | "batch_warning" | "batch_error");
+                    let can_merge = is_batch && self.last_batch_notif_at
+                        .map(|t| t.elapsed() < MERGE_WINDOW).unwrap_or(false);
+
+                    if can_merge {
+                        if let Some(list) = self.pending_notifications.as_mut() {
+                            if let Some(top) = list.first_mut() {
+                                // Parse "✅ Hoàn tất N hồ sơ" hoặc "⚠ Hoàn tất
+                                // s/t" từ title cũ, cộng dồn với live.
+                                let (prev_succ, prev_err, prev_total) =
+                                    parse_batch_counts(&top.title, &top.notif_type);
+                                let new_succ = prev_succ + live.succ;
+                                let new_err  = prev_err  + live.err;
+                                let new_total = prev_total + live.total;
+                                let (nt, title, body) = if new_err == 0 {
+                                    ("batch_done".to_string(),
+                                     format!("✅ Hoàn tất {} hồ sơ", new_total),
+                                     "AI đã trích xuất xong (NK + XK).".to_string())
+                                } else if new_succ == 0 {
+                                    ("batch_error".to_string(),
+                                     format!("❌ Thất bại {} hồ sơ", new_err),
+                                     "Xem chi tiết lỗi trong ứng dụng.".to_string())
+                                } else {
+                                    ("batch_warning".to_string(),
+                                     format!("⚠ Hoàn tất {}/{}", new_succ, new_total),
+                                     format!("Có {} lỗi, {} thành công.",
+                                             new_err, new_succ))
+                                };
+                                top.notif_type = nt;
+                                top.title = title.clone();
+                                top.body = Some(body);
+                                top.created_at = Some(chrono::Local::now()
+                                    .format("%Y-%m-%d %H:%M:%S").to_string());
+                                self.last_batch_notif_at = Some(
+                                    std::time::Instant::now());
+                                // Thay toast top (nếu còn) thành title merged
+                                if let Some(last) = self.toasts.last_mut() {
+                                    last.1 = title.clone();
+                                    last.0 = std::time::Instant::now();
+                                } else {
+                                    self.flash(title.clone(),
+                                        egui::Color32::from_rgb(90, 180, 110));
+                                }
+                                return;
+                            }
+                        }
+                    }
+
                     // Convert UserNotifLive → api_client::UserNotification shape để
                     // append chung vào pending_notifications list (UI render cùng component).
                     let synthesized = crate::api_client::UserNotification {
@@ -1857,6 +2002,9 @@ impl ToKhaiApp {
                         list.insert(0, synthesized);
                     } else {
                         self.pending_notifications = Some(vec![synthesized]);
+                    }
+                    if is_batch {
+                        self.last_batch_notif_at = Some(std::time::Instant::now());
                     }
                     // Toast góc dưới + mở popup
                     self.flash(live.title.clone(), egui::Color32::from_rgb(90, 180, 110));
@@ -4339,22 +4487,49 @@ impl ToKhaiApp {
     }
 
     pub fn ui_toast(&mut self, ctx: &egui::Context) {
-        let Some((started, msg, color)) = self.toast.clone() else { return; };
-        if started.elapsed() > std::time::Duration::from_secs(3) {
-            self.toast = None;
-            return;
+        // Patch 37.63.57 (Phase #13): Render stacked toasts — mới nhất ở trên,
+        // cũ đẩy xuống dưới, mỗi toast tự fade sau 4s.
+        const TOAST_LIFE: std::time::Duration = std::time::Duration::from_secs(4);
+        // Drop expired
+        self.toasts.retain(|(t, _, _)| t.elapsed() < TOAST_LIFE);
+        if self.toasts.is_empty() { return; }
+
+        // Render: toasts vẽ ngược chiều — toast MỚI NHẤT (cuối Vec) ở TRÊN, các
+        // toast cũ đẩy xuống dưới.
+        let mut y_offset = 50.0_f32;
+        let toasts_snapshot: Vec<_> = self.toasts.iter().rev().cloned().collect();
+        for (idx, (started, msg, color)) in toasts_snapshot.iter().enumerate() {
+            let remain = TOAST_LIFE.saturating_sub(started.elapsed());
+            let fade = (remain.as_secs_f32() / TOAST_LIFE.as_secs_f32()).clamp(0.0, 1.0);
+            let alpha = (0.55 + 0.35 * fade).clamp(0.0, 0.95);
+            let area_id = format!("toast_{}", idx);
+            egui::Area::new(area_id.into())
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .fill(color.linear_multiply(alpha))
+                        .rounding(8.0).inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).color(Color32::WHITE).strong());
+                        });
+                });
+            y_offset += 56.0;
         }
-        egui::Area::new("toast".into())
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 50.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(color.linear_multiply(0.9))
-                    .rounding(8.0).inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(msg).color(Color32::WHITE).strong());
-                    });
-            });
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// Patch 37.63.57 (Phase #13): số noti chưa đọc, dùng cho badge nút 🔔.
+    pub fn pending_notifications_count(&self) -> usize {
+        self.pending_notifications.as_ref().map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Patch 37.63.57 (Phase #13): mở popup noti thủ công (từ nút 🔔ở toolbar).
+    /// Nếu pending list rỗng → vẫn mở popup để user thấy "chưa có thông báo".
+    pub fn open_notification_popup(&mut self) {
+        if self.pending_notifications.is_none() {
+            self.pending_notifications = Some(Vec::new());
+        }
+        self.notification_popup_open = true;
     }
 
     /// Patch 37.31: Dòng log "nhiễu" (chi tiết nội bộ/debug) — ẩn khi bật chế độ Gọn.
