@@ -1253,7 +1253,11 @@ fn handle_ecus_stage(
             Some("ecus_open_form"), Some(70.0), None);
         let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
 
-        let step_total_estimate: usize = if inv.flow == FlowType::Export { 17 } else { 10 };
+        // Patch 37.63.54 (Phase #10): IDA có nhiều step hơn EDA (TTC + TTC2 + DSH + Ghi).
+        // Trước đây = 10 → log hiển thị "Step 18/10" (overshoot). Đếm thực tế từ process_import:
+        // ~6 nhóm 1 + 3 section người XK + 7 vận đơn + 1 switch TTC2 + ~8 TTC2 fields +
+        // 1 switch DSH + 1 switch back + 1 Ghi ≈ 28. Để buffer an toàn = 30.
+        let step_total_estimate: usize = if inv.flow == FlowType::Export { 17 } else { 30 };
         let _ = msg_tx.send(WorkerMsg::EcusProgress {
             invoice_no: inv.invoice_no.clone(), idx: idx + 1, total,
             step: "Mở form ECUS".into(), step_idx: 0,

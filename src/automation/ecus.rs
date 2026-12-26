@@ -505,6 +505,20 @@ impl EcusDriver {
             self.switch_to_tab(form, "Thông tin chung 2")?;
             self.sleep_interruptible(500)?;
 
+            // Patch 37.63.54 (Phase #10): User confirm field "Mã văn bản pháp quy khác"
+            // (ở section "Thông tin văn bản và giấy phép" đầu tab TTC2) là dropdown có
+            // validation — mặc định cần nhập "MO" + Tab để autocomplete chọn đúng.
+            // Field có 5 slot (giống Giấy phép), chỉ nhập slot ĐẦU (n=0).
+            progress("IDA: Mã văn bản pháp quy khác = MO", 85.0);
+            if let Err(e) = (|| -> Result<()> {
+                self.set_field_masked(form, "Mã văn bản pháp quy khác:", "MO", 0)?;
+                self.press_tab()?;
+                thread::sleep(Duration::from_millis(150));
+                Ok(())
+            })() {
+                ui_log(LogLevel::Warn, format!("⏭  Skip 'Mã văn bản pháp quy khác:': {}", e));
+            }
+
             // ── Nhóm 4: Hóa đơn thương mại ──
             progress("IDA: Hóa đơn thương mại", 86.0);
             // Patch 37.63.50 (Phase #6): User confirm set_dropdown_field không chọn
