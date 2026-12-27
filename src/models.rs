@@ -661,7 +661,10 @@ pub struct RItem {
     #[serde(default)] pub score: Option<i32>,
     #[serde(default)] pub doc: Option<String>,
     #[serde(default)] pub page: Option<i32>,
-    #[serde(default)] pub bbox: Option<[i32; 4]>,
+    #[serde(default)] pub bbox_part: Option<[i32; 4]>,
+    #[serde(default)] pub bbox_so_luong: Option<[i32; 4]>,
+    #[serde(default)] pub bbox_tri_gia: Option<[i32; 4]>,
+    #[serde(default)] pub bbox_xuat_xu: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

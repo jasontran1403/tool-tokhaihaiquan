@@ -969,19 +969,26 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             ui.add_space(4.0);
                             let full_w = ui.available_width();
                             // header
-                            recon_item_row(ui, full_w, None, false, light_text, light_muted, true);
+                            let _ = recon_item_row(ui, full_w, None, false, light_text, light_muted, true);
                             for it in &model.items {
                                 let key = format!("item-{}", it.idx);
                                 let selected = st.selected_key.as_deref() == Some(key.as_str());
-                                let resp = recon_item_row(ui, full_w, Some(it), selected, light_text, light_muted, false);
+                                let (resp, col) = recon_item_row(ui, full_w, Some(it), selected, light_text, light_muted, false);
                                 if resp.clicked() {
                                     st.selected_key = Some(key);
-                                    if let (Some(doc), Some(page), Some(bbox)) =
-                                        (it.doc.clone(), it.page, it.bbox) {
+                                    // ô nào click → bbox ô đó (mô tả dùng chung bbox part).
+                                    let bbox = match col {
+                                        Some(3) => it.bbox_so_luong,
+                                        Some(4) => it.bbox_tri_gia,
+                                        Some(5) => it.bbox_xuat_xu,
+                                        _ => it.bbox_part,
+                                    };
+                                    if let (Some(doc), Some(page), Some(bb)) =
+                                        (it.doc.clone(), it.page, bbox) {
                                         st.cur_doc = Some(doc.clone());
                                         st.cur_page = page;
                                         st.hi = Some(crate::app::ReconcileHi {
-                                            doc: doc.clone(), page, bbox,
+                                            doc: doc.clone(), page, bbox: bb,
                                             started: std::time::Instant::now() });
                                         st.scroll_once = true;
                                         want_page = Some((doc, page));
@@ -1120,9 +1127,10 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     }
 }
 
-/// 1 dòng bảng hàng hóa (header nếu it=None). Trả response click.
+/// 1 dòng bảng hàng hóa (header nếu it=None). Trả (response, cột được click 0..5).
 fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RItem>,
-                  selected: bool, text_col: Color32, muted: Color32, header: bool) -> egui::Response {
+                  selected: bool, text_col: Color32, muted: Color32, header: bool)
+                  -> (egui::Response, Option<usize>) {
     let h = if header { 24.0_f32 } else { 30.0_f32 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(full_w, h), egui::Sense::click());
     let p = ui.painter_at(rect);
@@ -1163,7 +1171,16 @@ fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RIt
             p.circle_filled(egui::pos2(rect.right() - 6.0, cy), 3.0, recon_score_color(sc));
         }
     }
-    resp
+    // xác định ô được click theo vị trí con trỏ
+    let mut clicked_col = None;
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            for i in 0..6usize {
+                if pos.x >= xs[i] && pos.x < xs[i + 1] { clicked_col = Some(i); break; }
+            }
+        }
+    }
+    (resp, clicked_col)
 }
 
 /// Patch 37.63.6: Popup confirm xóa — hiện khi bấm nút 🗑 Xóa.
