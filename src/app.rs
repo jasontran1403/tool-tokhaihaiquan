@@ -1198,11 +1198,17 @@ impl ToKhaiApp {
             self.flash("Chưa chọn invoice nào để tạo tờ khai", Color32::from_rgb(230, 150, 60));
             return;
         }
-        // Tick ids → invoice_nos → backend ids (từ server_invoices; local id ≠ backend id).
+        // CHỈ gửi invoice đã xử lý xong data (Ready). Tick ids → invoice_nos (lọc Ready)
+        // → backend ids (từ server_invoices; local id ≠ backend id).
         let rows = self.display_rows();
         let sel_nos: std::collections::HashSet<String> = rows.iter()
-            .filter(|r| sel.contains(&r.id))
+            .filter(|r| sel.contains(&r.id) && r.status == InvoiceStatus::Ready)
             .map(|r| r.invoice_no.clone()).filter(|s| !s.is_empty()).collect();
+        if sel_nos.is_empty() {
+            self.flash("Chỉ tạo được tờ khai cho invoice đã xử lý xong data",
+                       Color32::from_rgb(230, 150, 60));
+            return;
+        }
         let ids: Vec<i64> = self.server_invoices.iter()
             .filter(|r| sel_nos.contains(&r.invoice_no))
             .map(|r| r.id).collect();
@@ -5088,6 +5094,25 @@ impl ToKhaiApp {
         self.drop_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         if dropped.is_empty() { return; }
+
+        // HANDOFF v5 (M1): nếu modal Master Data đang mở → nhận FILE .xlsx (không phải folder).
+        if self.master_modal.open {
+            if let Some(file) = dropped.iter().find(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(),
+                                          "xlsx" | "xlsb" | "xls" | "xlsm"))
+                        .unwrap_or(false)
+            }) {
+                self.master_modal.picked = Some(file.to_path_buf());
+                self.master_modal.result = None;
+                self.flash("Đã chọn file master — chọn loại để nạp", Color32::from_rgb(90, 180, 110));
+                return;
+            }
+            self.flash("Master Data chỉ nhận file Excel (.xlsx/.xlsb/.xls/.xlsm)",
+                       Color32::from_rgb(230, 150, 60));
+            return;
+        }
 
         let dirs: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_dir()).collect();
         if dirs.is_empty() {

@@ -13,7 +13,7 @@ use crate::ws_client::{self, WsEvent};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -232,6 +232,7 @@ fn run_loop(
         let cmd_tx_ws = cmd_tx_self.clone();
         let is_worker_ws = is_worker.clone();
         let stopped_ws = stopped.clone();
+        let token_handle_ws = token_handle.clone();
         thread::Builder::new().name("ws-handler".into()).spawn(move || {
             while let Ok(ev) = ws_rx.recv() {
                 tracing::debug!("WS event: {:?}", ev);
@@ -344,15 +345,51 @@ fn run_loop(
                                 .map(|r| r.id).collect(),
                             Err(_) => Vec::new(),
                         };
-                        if !local_ids.is_empty() {
+                        if local_ids.is_empty() {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("Nhận create_tokhai_request nhưng chưa map được invoice local: {:?}", nos) });
+                        } else if ECUS_WORK.lock().active {
+                            // Đang chạy 1 wave → tải file (thread riêng để không chẹn ws-handler)
+                            // rồi NỐI vào cuối nhóm cùng loại trong hàng đợi đang chạy.
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("➕ Thêm {} invoice vào JOB đang chạy (tải file...)",
+                                    local_ids.len()) });
+                            let token = token_handle_ws.read().unwrap().clone();
+                            let msg_tx2 = msg_tx.clone();
+                            let cmd_tx2 = cmd_tx_ws.clone();
+                            let stopped2 = stopped_ws.clone();
+                            let ids2 = local_ids.clone();
+                            thread::Builder::new().name("ecus-inject".into()).spawn(move || {
+                                let dbx = match Db::open() { Ok(d) => d, Err(_) => return };
+                                let api = match ApiClient::new() { Ok(a) => a, Err(_) => return };
+                                api.set_token(token);
+                                let ok = do_download_files(&dbx, &api, &ids2, &msg_tx2);
+                                let mut injected = 0usize;
+                                let mut orphans: Vec<i64> = Vec::new();
+                                for id in ok {
+                                    let flow = dbx.get_invoice(id).ok().flatten().map(|i| i.flow);
+                                    let Some(flow) = flow else { continue; };
+                                    if try_inject_ecus(id, flow) { injected += 1; }
+                                    else { orphans.push(id); }
+                                }
+                                if injected > 0 {
+                                    let _ = msg_tx2.send(WorkerMsg::Log { level: LogLevel::Success,
+                                        message: format!("➕ Đã nối {} invoice vào cuối hàng đợi (theo loại)", injected) });
+                                    let _ = msg_tx2.send(WorkerMsg::AllChanged);
+                                }
+                                // Wave kết thúc ngay lúc đang tải → khởi động wave mới cho phần còn lại.
+                                if !orphans.is_empty() {
+                                    stopped2.store(false, Ordering::SeqCst);
+                                    let _ = cmd_tx2.send(WorkerCmd::DownloadAndRunEcus(orphans));
+                                }
+                            }).ok();
+                        } else {
+                            // Không có wave → chạy wave mới qua main loop.
                             stopped_ws.store(false, Ordering::SeqCst);
                             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
                                 message: format!("📥 Nhận lệnh tạo tờ khai: {} invoice → tải file + chạy ECUS",
                                     local_ids.len()) });
                             let _ = cmd_tx_ws.send(WorkerCmd::DownloadAndRunEcus(local_ids));
-                        } else {
-                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
-                                message: format!("Nhận create_tokhai_request nhưng chưa map được invoice local: {:?}", nos) });
                         }
                     }
                     hub.deliver(ev);
@@ -547,6 +584,8 @@ fn run_loop(
             }
             WorkerCmd::StopAll => {
                 stopped.store(true, Ordering::SeqCst);
+                // HANDOFF v5 (M4): Ngưng → reset loại đang chạy (wave mới mặc định xuất trước).
+                *CURRENT_ECUS_FLOW.lock() = None;
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
                     message: "Yêu cầu dừng tất cả job đang chạy".into() });
             }
@@ -777,6 +816,42 @@ static SCHEDULER_STATE: parking_lot::Mutex<SchedulerState> =
         delay_min: 30,
         start_min: 0,
     });
+
+/// HANDOFF v5 (M4 bổ sung): flow của invoice ECUS vừa xử lý gần nhất. Khi USER thêm
+/// invoice giữa chừng (wave mới), sort "loại đang chạy hiện tại" lên trước để ECUS ít
+/// phải switch form IDA/EDA. Reset None khi Ngưng (StopAll) → wave mới mặc định xuất trước.
+static CURRENT_ECUS_FLOW: parking_lot::Mutex<Option<FlowType>> = parking_lot::Mutex::new(None);
+
+/// HANDOFF v5 (M4 bổ sung): HÀNG ĐỢI ECUS ĐANG CHẠY — dùng chung giữa worker thread
+/// (handle_ecus_stage drain) và ws-handler thread (USER thêm invoice giữa chừng → append).
+/// Khi đang chạy, invoice mới được NỐI VÀO CUỐI NHÓM CÙNG LOẠI (xuất chèn trước nhập đầu
+/// tiên, nhập push cuối) → ví dụ đang 4X3N chạy tới X2, thêm 1X2N → thành 5X5N liên tục.
+/// `active` + `queue` chung 1 lock để tránh race lúc wave kết thúc đúng lúc append.
+struct EcusWork {
+    active: bool,
+    queue: VecDeque<(i64, FlowType)>,
+}
+static ECUS_WORK: parking_lot::Mutex<EcusWork> =
+    parking_lot::Mutex::new(EcusWork { active: false, queue: VecDeque::new() });
+
+/// Thử NỐI 1 invoice vào hàng đợi ECUS đang chạy (atomic check+insert). Trả về:
+///   true  = đã nối vào wave đang chạy (append cuối nhóm cùng loại).
+///   false = wave đã kết thúc → caller phải khởi động wave mới cho invoice này.
+fn try_inject_ecus(id: i64, flow: FlowType) -> bool {
+    let mut w = ECUS_WORK.lock();
+    if !w.active { return false; }
+    match flow {
+        // Xuất: chèn ngay TRƯỚC invoice nhập đầu tiên (= nối cuối nhóm xuất).
+        FlowType::Export => {
+            let pos = w.queue.iter().position(|(_, f)| *f == FlowType::Import)
+                .unwrap_or(w.queue.len());
+            w.queue.insert(pos, (id, flow));
+        }
+        // Nhập: nối cuối hàng đợi.
+        FlowType::Import => w.queue.push_back((id, flow)),
+    }
+    true
+}
 
 /// Gọi khi JOB (scan + AI + ECUS) đã xong — quay lại Sleeping tới mốc 30 phút kế tiếp.
 fn finish_scheduler_job(msg_tx: &Sender<WorkerMsg>) {
@@ -1242,24 +1317,33 @@ fn handle_ecus_stage(
     stopped: &Arc<AtomicBool>,
     api_ref: Option<&ApiClient>,
 ) {
-    let ids: Vec<i64> = {
-        let mut ranked: Vec<(i64, u8)> = ids.iter().map(|id| {
-            let rank = match db.get_invoice(*id) {
-                Ok(Some(inv)) if inv.flow == FlowType::Export => 0u8,
-                Ok(Some(_)) => 1u8,
-                _ => 2u8,
-            };
-            (*id, rank)
+    // HANDOFF v5 (M4): nạp hàng đợi ECUS dùng chung (sort theo LOẠI ĐANG CHẠY nếu có,
+    // mặc định xuất trước nhập sau). Vòng lặp drain hàng đợi này + USER có thể NỐI thêm
+    // invoice giữa chừng (ws-handler → try_inject_ecus) → vòng lặp tự đọc được ngay.
+    let initial: VecDeque<(i64, FlowType)> = {
+        let current = *CURRENT_ECUS_FLOW.lock();
+        let mut ranked: Vec<(i64, FlowType, u8)> = ids.iter().filter_map(|id| {
+            match db.get_invoice(*id) {
+                Ok(Some(inv)) => {
+                    let rank = match (current, inv.flow) {
+                        (Some(cur), f) => if f == cur { 0u8 } else { 1u8 },
+                        (None, FlowType::Export) => 0u8,
+                        (None, FlowType::Import) => 1u8,
+                    };
+                    Some((*id, inv.flow, rank))
+                }
+                _ => None,
+            }
         }).collect();
-        ranked.sort_by_key(|(_, r)| *r);
-        let order: Vec<i64> = ranked.into_iter().map(|(id, _)| id).collect();
-        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-            message: format!("[queue] Group theo flow (xuất trước, nhập sau): {:?}", order) });
-        order
+        ranked.sort_by_key(|(_, _, r)| *r);
+        ranked.into_iter().map(|(id, f, _)| (id, f)).collect()
     };
+    {
+        let mut w = ECUS_WORK.lock();
+        w.queue = initial;
+        w.active = true;
+    }
 
-    let total = ids.len();
-    overlay.lock().total = total;
     overlay.lock().done = 0;
 
     {
@@ -1273,14 +1357,29 @@ fn handle_ecus_stage(
         let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![dummy]));
     }
 
-    for (idx, id) in ids.iter().enumerate() {
+    let mut processed = 0usize;
+    loop {
         if stopped.load(Ordering::SeqCst) {
+            { let mut w = ECUS_WORK.lock(); w.active = false; w.queue.clear(); }
             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
                 message: "⏸ Dừng pipeline xử lý".into() });
             break;
         }
 
-        let inv = match db.get_invoice(*id) {
+        // Lấy invoice kế tiếp (user có thể vừa nối thêm vào cuối nhóm cùng loại).
+        let id: i64 = {
+            let mut w = ECUS_WORK.lock();
+            match w.queue.pop_front() {
+                Some((id, _)) => id,
+                None => { w.active = false; break; } // hết hàng đợi → kết thúc wave
+            }
+        };
+        let idx = processed;          // 0-based (giữ ngữ nghĩa như vòng for cũ)
+        processed += 1;
+        let total = { let w = ECUS_WORK.lock(); processed + w.queue.len() };
+        overlay.lock().total = total;
+
+        let inv = match db.get_invoice(id) {
             Ok(Some(i)) => i, _ => continue,
         };
         // Patch 37.63.25: BỎ check cross-user warning (xem comment ở batch_upload_phase).
@@ -1298,6 +1397,9 @@ fn handle_ecus_stage(
             overlay.lock().done = idx + 1;
             continue;
         }
+
+        // HANDOFF v5 (M4): ghi nhận loại đang chạy → wave sau (user thêm giữa chừng) nối tiếp.
+        *CURRENT_ECUS_FLOW.lock() = Some(inv.flow);
 
         let _ = db.set_status(inv.id, InvoiceStatus::EcusProcessing,
             Some("ecus_open_form"), Some(70.0), None);
@@ -1352,8 +1454,10 @@ fn handle_ecus_stage(
 
         let final_action = {
             let mut next_flow: Option<FlowType> = None;
-            for next_id in ids.iter().skip(idx + 1) {
-                if let Ok(Some(ni)) = db.get_invoice(*next_id) {
+            // HANDOFF v5 (M4): peek hàng đợi động để biết flow kế tiếp (user có thể vừa nối).
+            let pending: Vec<i64> = { ECUS_WORK.lock().queue.iter().map(|(id, _)| *id).collect() };
+            for next_id in pending {
+                if let Ok(Some(ni)) = db.get_invoice(next_id) {
                     if ni.ai_data_json.is_some() && !db.has_cross_warning(ni.id).unwrap_or(false) {
                         next_flow = Some(ni.flow);
                         break;
@@ -1473,6 +1577,8 @@ fn handle_ecus_stage(
         }
     }
 
+    // HANDOFF v5 (M4): đảm bảo wave đóng (mọi nhánh break — lỗi/stop/hết hàng đợi).
+    { let mut w = ECUS_WORK.lock(); w.active = false; w.queue.clear(); }
     overlay.lock().active_jobs.clear();
     let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![]));
     let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,

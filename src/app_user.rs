@@ -355,23 +355,28 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         }
 
         // ── HANDOFF v5 (M4): Tạo tờ khai + Ngưng ──
-        let n_sel = app.selected_user_delete.len();
+        // Chỉ tính invoice ĐÃ xử lý xong data (Ready). Cho phép thêm KỂ CẢ khi worker đang
+        // chạy (worker nhận thêm → đưa vào queue, sort theo loại đang chạy).
+        let frows = app.filtered_rows_cloned();
+        let n_ready_sel = frows.iter()
+            .filter(|r| app.selected_user_delete.contains(&r.id)
+                     && r.status == InvoiceStatus::Ready)
+            .count();
         let job_active = app.user_job_active
-            || app.filtered_rows_cloned().iter()
-                .any(|r| r.status == InvoiceStatus::EcusProcessing);
-        ui.add_enabled_ui(n_sel > 0 && !job_active, |ui| {
+            || frows.iter().any(|r| r.status == InvoiceStatus::EcusProcessing);
+        ui.add_enabled_ui(n_ready_sel > 0, |ui| {
             let r = ui.add(egui::Button::new(
-                    RichText::new(format!("✅ Tạo tờ khai ({})", n_sel))
+                    RichText::new(format!("✅ Tạo tờ khai ({})", n_ready_sel))
                         .size(13.0).color(Color32::WHITE).strong())
-                .fill(if n_sel > 0 && !job_active { Color32::from_rgb(60, 170, 90) }
+                .fill(if n_ready_sel > 0 { Color32::from_rgb(60, 170, 90) }
                       else { Color32::from_rgb(100, 100, 110) })
                 .rounding(4.0)
                 .min_size(egui::vec2(140.0_f32, BTN_HEIGHT)));
-            if n_sel == 0 {
-                r.on_disabled_hover_text("Tick chọn invoice (đã có dữ liệu) trước");
-            } else if job_active {
-                r.on_disabled_hover_text("Đang tạo tờ khai — bấm Ngưng nếu muốn dừng");
-            } else if r.on_hover_text("Gửi invoice đã chọn cho worker tạo tờ khai").clicked() {
+            if n_ready_sel == 0 {
+                r.on_disabled_hover_text(
+                    "Chỉ chọn được invoice ĐÃ xử lý xong data (trạng thái 'Chờ tạo tờ khai')");
+            } else if r.on_hover_text(
+                "Gửi invoice đã xử lý xong cho worker (có thể thêm khi đang chạy)").clicked() {
                 app.action_user_create_tokhai();
             }
         });
@@ -471,9 +476,6 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
     let text_h = egui::TextStyle::Body.resolve(ui.style()).size + 14.0;
     let filtered: Vec<InvoiceRow> = app.filtered_rows_cloned();
     let is_dark = app.is_dark();
-    // HANDOFF v5 (M4 — R-M4-5): đang tạo tờ khai → KHÓA tick/untick.
-    let job_active = app.user_job_active
-        || filtered.iter().any(|r| r.status == InvoiceStatus::EcusProcessing);
 
     // Patch 37.63.11: Empty state FULLSCREEN centered — thay vì 1 row trong table
     if filtered.is_empty() && app.rows_all_len() == 0 {
@@ -518,14 +520,12 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         .header(32.0_f32, |mut header| {
             header.col(|ui| {
                 let mut on = all_selected;
-                ui.add_enabled_ui(!job_active, |ui| {
-                    let r = ui.checkbox(&mut on, "");
-                    if job_active {
-                        r.on_disabled_hover_text("Đang tạo tờ khai — bấm Ngưng để thao tác");
-                    } else if r.on_hover_text("Chọn/bỏ chọn tất cả invoice hiển thị").changed() {
-                        app.user_toggle_select_all(on);
-                    }
-                });
+                if ui.checkbox(&mut on, "")
+                    .on_hover_text("Chọn/bỏ chọn tất cả invoice hiển thị")
+                    .changed()
+                {
+                    app.user_toggle_select_all(on);
+                }
             });
             header.col(|ui| { ui.strong("Dạng"); });
             header.col(|ui| { ui.strong("Folder"); });
@@ -544,14 +544,9 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         } else {
                             "Click: toggle. Shift+click: chọn range từ ô trước"
                         };
-                        ui.add_enabled_ui(!job_active, |ui| {
-                            let r = ui.checkbox(&mut on, "");
-                            if job_active {
-                                r.on_disabled_hover_text("Đang tạo tờ khai — bấm Ngưng để thao tác");
-                            } else if r.on_hover_text(hint).changed() {
-                                app.user_toggle_select(idx, row.id, shift_held);
-                            }
-                        });
+                        if ui.checkbox(&mut on, "").on_hover_text(hint).changed() {
+                            app.user_toggle_select(idx, row.id, shift_held);
+                        }
                     });
                     tr.col(|ui| {
                         let (icon, text, color) = match row.flow {
