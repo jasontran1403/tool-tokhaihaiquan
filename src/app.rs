@@ -232,6 +232,8 @@ pub struct ReconcileDialog {
     pub hi: Option<ReconcileHi>,
     /// true → frame sau sẽ scroll tới bbox (sau khi texture sẵn sàng).
     pub scroll_once: bool,
+    /// hệ số zoom ảnh preview (mặc định 1.25).
+    pub zoom: f32,
 }
 
 /// Highlight bbox đang hiển thị bên phải.
@@ -1070,7 +1072,7 @@ impl ToKhaiApp {
             selected_key: None, cur_doc: None, cur_page: 0,
             page_tex: std::collections::HashMap::new(),
             pending: std::collections::HashSet::new(),
-            hi: None, scroll_once: false,
+            hi: None, scroll_once: false, zoom: 1.25,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());

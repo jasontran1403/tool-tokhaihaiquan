@@ -646,6 +646,22 @@ pub struct ReconcileModel {
     #[serde(default)] pub has_ai_data: bool,
     #[serde(default)] pub docs: Vec<RDoc>,
     #[serde(default)] pub sections: Vec<RSection>,
+    #[serde(default)] pub items: Vec<RItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RItem {
+    #[serde(default)] pub idx: i32,
+    #[serde(default)] pub part_number: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub so_luong: String,
+    #[serde(default)] pub don_gia: String,
+    #[serde(default)] pub tri_gia: String,
+    #[serde(default)] pub xuat_xu: String,
+    #[serde(default)] pub score: Option<i32>,
+    #[serde(default)] pub doc: Option<String>,
+    #[serde(default)] pub page: Option<i32>,
+    #[serde(default)] pub bbox: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

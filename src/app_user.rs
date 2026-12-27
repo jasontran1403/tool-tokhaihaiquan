@@ -15,7 +15,7 @@
 //! Module này KHÔNG đụng vào state của `ToKhaiApp` ngoài field public cần đọc.
 //! Toàn bộ dispatch nằm trong `app.rs::update()`.
 
-use crate::app::{AiDataState, EcusBatchResult, ToKhaiApp};
+use crate::app::{AiDataState, ToKhaiApp};
 use crate::models::*;
 use egui::{Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -581,9 +581,9 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                                 .min_size(egui::vec2(0.0_f32, 22.0_f32))
                                 .rounding(4.0_f32);
                             let r = ui.add(btn).on_hover_text(
-                                format!("Click để xem JSON đã trích xuất\n{}", &row.pdf_path));
+                                format!("Click để mở ĐỐI CHIẾU data đã trích xuất\n{}", &row.pdf_path));
                             if r.clicked() {
-                                app.open_ai_data_dialog(&row.invoice_no, &row.folder_name);
+                                app.open_reconcile(row.id, &row.invoice_no);
                             }
                         } else {
                             ui.add(egui::Label::new(
@@ -616,20 +616,18 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         }
                     });
                     tr.col(|ui| {
-                        let enabled = row.has_ai_data;
-                        ui.add_enabled_ui(enabled, |ui| {
-                            let btn = egui::Button::new(RichText::new("🔍 Đối chiếu")
-                                .size(12.5).color(if enabled {
-                                    Color32::from_rgb(90, 160, 230)
-                                } else { Color32::GRAY }));
-                            let r = ui.add(btn);
-                            if !enabled {
-                                r.clone().on_disabled_hover_text(
-                                    "Cần AI trích xuất xong mới đối chiếu được");
-                            } else if r.clicked() {
-                                app.open_reconcile(row.id, &row.invoice_no);
-                            }
-                        });
+                        // HANDOFF v5: nút này dành cho ĐỐI CHIẾU với TỜ KHAI NHÁP (.xlsx trên
+                        // server) — Module 5, CHƯA triển khai. Đối chiếu data đã trích xuất thì
+                        // click vào BADGE folder (xanh) ở cột Folder.
+                        let btn = egui::Button::new(RichText::new("🔍 Đối chiếu nháp")
+                            .size(12.5).color(Color32::from_rgb(140, 150, 165)));
+                        if ui.add(btn).on_hover_text(
+                            "Đối chiếu với tờ khai nháp (.xlsx) — sẽ triển khai ở Module 5.\n\
+                             Để đối chiếu data đã trích xuất: click badge folder xanh.").clicked() {
+                            app.flash("Đối chiếu tờ khai nháp (.xlsx) sẽ có ở Module 5. \
+                                       Giờ hãy click badge folder xanh để đối chiếu data đã trích.".to_string(),
+                                Color32::from_rgb(90, 140, 200));
+                        }
                     });
                 });
             }
@@ -788,46 +786,58 @@ fn recon_score_color(score: i32) -> Color32 {
     else { Color32::from_rgb(200, 70, 70) }
 }
 
-/// Vẽ 1 dòng field (label + value + badge nguồn + chấm score). Trả response click.
-fn recon_field_row(ui: &mut egui::Ui, f: &crate::models::RField,
-                   selected: bool, text_col: Color32, muted: Color32) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), egui::Sense::click());
+fn recon_trunc(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    } else { s.to_string() }
+}
+
+/// Vẽ 1 CARD field (ảnh 4): label + badge nguồn trên; ô value có viền dưới; chấm score.
+fn recon_field_card(ui: &mut egui::Ui, f: &crate::models::RField, selected: bool,
+                    card_w: f32, text_col: Color32, muted: Color32) -> egui::Response {
+    let card_h = 60.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
     let p = ui.painter_at(rect);
-    let bg = if selected { Color32::from_rgb(230, 238, 250) }
-             else if resp.hovered() { Color32::from_rgb(238, 240, 244) }
-             else { Color32::TRANSPARENT };
-    p.rect_filled(rect, 5.0, bg);
-    if selected {
-        p.rect_stroke(rect, 5.0, egui::Stroke::new(1.2, Color32::from_rgb(90, 140, 220)));
-    }
+    // nền card
+    p.rect(rect, 6.0_f32,
+        if selected { Color32::from_rgb(235, 242, 252) } else { Color32::from_rgb(252, 252, 253) },
+        egui::Stroke::new(if selected { 1.4_f32 } else { 1.0_f32 },
+            if selected { Color32::from_rgb(90, 140, 220) } else { Color32::from_rgb(222, 226, 232) }));
     let x = rect.left() + 10.0;
-    // label (trên)
+    // label (trên-trái)
     p.text(egui::pos2(x, rect.top() + 6.0), egui::Align2::LEFT_TOP, &f.label,
         egui::FontId::proportional(11.0), muted);
-    // value (dưới) — gộp xuống dòng + cắt ngắn tránh tràn
-    let raw = if f.value.trim().is_empty() { "⌨ Cần nhập".to_string() }
-              else { f.value.replace('\n', " / ") };
-    let val = if raw.chars().count() > 46 {
-        format!("{}…", raw.chars().take(45).collect::<String>())
-    } else { raw };
-    let val_col = if f.value.trim().is_empty() { muted } else { text_col };
-    p.text(egui::pos2(x, rect.top() + 23.0), egui::Align2::LEFT_TOP, &val,
-        egui::FontId::proportional(14.0), val_col);
-    // badge nguồn (trên-phải) + "+N" alt
+    // badge nguồn (trên-phải) + "+N"
     let mut badge = f.source_label().to_string();
     if let Some(alts) = &f.alts { if !alts.is_empty() { badge = format!("{} +{}", badge, alts.len()); } }
-    p.text(egui::pos2(rect.right() - 10.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, &badge,
-        egui::FontId::proportional(10.5), recon_source_color(&f.source));
-    // chấm score (dưới-phải)
+    p.text(egui::pos2(rect.right() - 9.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, &badge,
+        egui::FontId::proportional(10.0), recon_source_color(&f.source));
+    // ô value có viền
+    let box_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 8.0, rect.top() + 24.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 7.0));
+    let empty = f.value.trim().is_empty();
+    p.rect(box_rect, 4.0_f32,
+        if empty { Color32::from_rgb(255, 250, 244) } else { Color32::from_rgb(248, 249, 251) },
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(226, 229, 235)));
+    // chấm score (trong ô, bên phải)
+    let mut val_right = box_rect.right() - 8.0;
     if let Some(sc) = f.score {
         if f.source != "manual" {
-            let cy = rect.top() + 31.0;
-            p.circle_filled(egui::pos2(rect.right() - 14.0, cy), 4.0, recon_score_color(sc));
-            p.text(egui::pos2(rect.right() - 24.0, rect.top() + 24.0), egui::Align2::RIGHT_TOP,
-                format!("{}%", sc), egui::FontId::proportional(10.0), muted);
+            let cy = box_rect.center().y;
+            p.circle_filled(egui::pos2(box_rect.right() - 10.0, cy), 3.5, recon_score_color(sc));
+            p.text(egui::pos2(box_rect.right() - 18.0, cy), egui::Align2::RIGHT_CENTER,
+                format!("{}%", sc), egui::FontId::proportional(9.5), muted);
+            val_right = box_rect.right() - 54.0;
         }
     }
+    // value text (cắt vừa ô)
+    let raw = if empty { "⌨ Cần nhập".to_string() } else { f.value.replace('\n', " / ") };
+    let avail = (val_right - (box_rect.left() + 8.0)).max(20.0);
+    let maxc = (avail / 6.6) as usize;
+    let val = recon_trunc(&raw, maxc.max(4));
+    p.text(egui::pos2(box_rect.left() + 8.0, box_rect.center().y), egui::Align2::LEFT_CENTER, &val,
+        egui::FontId::proportional(13.0), if empty { muted } else { text_col });
     resp
 }
 
@@ -836,7 +846,6 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let mut st = app.reconcile_state.take().unwrap();
 
     let light_bg = Color32::from_rgb(252, 252, 253);
-    let light_panel = Color32::from_rgb(244, 246, 249);
     let light_border = Color32::from_rgb(220, 224, 230);
     let light_text = Color32::from_rgb(30, 34, 42);
     let light_muted = Color32::from_rgb(110, 118, 130);
@@ -844,7 +853,7 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let window_frame = egui::Frame::window(&ctx.style())
         .fill(light_bg)
         .stroke(egui::Stroke::new(1.0_f32, light_border))
-        .inner_margin(egui::Margin::same(12.0_f32))
+        .inner_margin(egui::Margin::same(16.0_f32))
         .shadow(egui::epaint::Shadow::NONE);
 
     let mut open = true;
@@ -854,13 +863,9 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         (screen.height() - 40.0_f32).max(440.0_f32),
     );
 
-    // Intent thu thập trong closure → áp dụng sau khi đóng window.
     let mut want_page: Option<(String, i32)> = None;
-
-    // Clone model ra ngoài để tránh borrow st (vừa đọc model vừa sửa selection).
     let model_opt = st.model.clone();
 
-    // Default doc preview = PDF đầu tiên.
     if st.cur_doc.is_none() {
         if let Some(m) = &model_opt {
             if let Some(d) = m.docs.iter().find(|d| d.kind == "pdf") {
@@ -905,55 +910,96 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
             }
 
             let avail_h = ui.available_height();
-            ui.columns(2, |cols| {
-                // ─────────── LEFT: form field + nguồn + score ───────────
-                {
-                    let ui = &mut cols[0];
-                    ui.set_min_height(avail_h);
+            // Tỉ lệ 2 cột: trái 52% / phải 48%
+            let total_w = ui.available_width();
+            let left_w = (total_w * 0.52).floor();
+
+            ui.horizontal_top(|ui| {
+                // ─────────── LEFT: form card grid + bảng hàng hóa ───────────
+                ui.allocate_ui_with_layout(egui::vec2(left_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
                     egui::ScrollArea::vertical().id_source("recon_left")
                         .auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add_space(2.0);
                         for sec in &model.sections {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&sec.title).size(14.0).strong()
-                                .color(Color32::from_rgb(60, 70, 90)));
-                            ui.separator();
-                            for f in &sec.fields {
-                                let selected = st.selected_key.as_deref() == Some(f.key.as_str());
-                                let resp = recon_field_row(ui, f, selected, light_text, light_muted);
-                                if let Some(note) = &f.note {
-                                    resp.clone().on_hover_text(note);
-                                }
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(&sec.title).size(14.5).strong()
+                                .color(Color32::from_rgb(55, 65, 85)));
+                            ui.add_space(4.0);
+                            // grid responsive
+                            let pane_w = ui.available_width();
+                            let cols = ((pane_w / 232.0).floor() as usize).clamp(1, 5);
+                            let gap = 8.0_f32;
+                            let card_w = ((pane_w - gap * (cols as f32 - 1.0)) / cols as f32 - 0.5).max(120.0);
+                            for chunk in sec.fields.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for f in chunk {
+                                        let selected = st.selected_key.as_deref() == Some(f.key.as_str());
+                                        let resp = recon_field_card(ui, f, selected, card_w, light_text, light_muted);
+                                        if let Some(note) = &f.note { resp.clone().on_hover_text(note); }
+                                        if resp.clicked() {
+                                            st.selected_key = Some(f.key.clone());
+                                            if f.has_locator() {
+                                                let doc = f.doc.clone().unwrap();
+                                                let page = f.page.unwrap();
+                                                st.cur_doc = Some(doc.clone());
+                                                st.cur_page = page;
+                                                st.hi = Some(crate::app::ReconcileHi {
+                                                    doc: doc.clone(), page, bbox: f.bbox.unwrap(),
+                                                    started: std::time::Instant::now(),
+                                                });
+                                                st.scroll_once = true;
+                                                want_page = Some((doc, page));
+                                            } else {
+                                                st.hi = None;
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                        }
+
+                        // ─── Bảng hàng hóa ───
+                        if !model.items.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(format!("Hàng hóa ({} dòng)", model.items.len()))
+                                .size(14.5).strong().color(Color32::from_rgb(55, 65, 85)));
+                            ui.add_space(4.0);
+                            let full_w = ui.available_width();
+                            // header
+                            recon_item_row(ui, full_w, None, false, light_text, light_muted, true);
+                            for it in &model.items {
+                                let key = format!("item-{}", it.idx);
+                                let selected = st.selected_key.as_deref() == Some(key.as_str());
+                                let resp = recon_item_row(ui, full_w, Some(it), selected, light_text, light_muted, false);
                                 if resp.clicked() {
-                                    st.selected_key = Some(f.key.clone());
-                                    if f.has_locator() {
-                                        let doc = f.doc.clone().unwrap();
-                                        let page = f.page.unwrap();
+                                    st.selected_key = Some(key);
+                                    if let (Some(doc), Some(page), Some(bbox)) =
+                                        (it.doc.clone(), it.page, it.bbox) {
                                         st.cur_doc = Some(doc.clone());
                                         st.cur_page = page;
                                         st.hi = Some(crate::app::ReconcileHi {
-                                            doc: doc.clone(), page, bbox: f.bbox.unwrap(),
-                                            started: std::time::Instant::now(),
-                                        });
+                                            doc: doc.clone(), page, bbox,
+                                            started: std::time::Instant::now() });
                                         st.scroll_once = true;
                                         want_page = Some((doc, page));
-                                    } else {
-                                        // Nguồn cố định/quy tắc/manual → không highlight, chỉ hiện note.
-                                        st.hi = None;
-                                    }
+                                    } else { st.hi = None; }
                                 }
                             }
                         }
-                        ui.add_space(12.0);
+                        ui.add_space(16.0);
                     });
-                }
+                });
+
+                ui.add_space(10.0);
 
                 // ─────────── RIGHT: preview chứng từ + highlight ───────────
-                {
-                    let ui = &mut cols[1];
-                    ui.set_min_height(avail_h);
-
-                    // Tabs chứng từ
-                    ui.horizontal_wrapped(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), avail_h),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
+                    // Tabs chứng từ + zoom
+                    ui.horizontal(|ui| {
                         for d in &model.docs {
                             let sel = st.cur_doc.as_deref() == Some(d.id.as_str());
                             if ui.selectable_label(sel, &d.label).clicked() {
@@ -962,10 +1008,15 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                 st.hi = None;
                             }
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("➕").clicked() { st.zoom = (st.zoom + 0.15).min(3.0); }
+                            ui.label(RichText::new(format!("{}%", (st.zoom * 100.0) as i32)).small().color(light_muted));
+                            if ui.small_button("➖").clicked() { st.zoom = (st.zoom - 0.15).max(0.5); }
+                        });
                     });
                     ui.separator();
 
-                    // Field đang chọn → note nguồn
+                    // note nguồn field đang chọn
                     if let Some(k) = &st.selected_key {
                         if let Some(f) = model.sections.iter().flat_map(|s| &s.fields).find(|f| &f.key == k) {
                             if let Some(note) = &f.note {
@@ -984,7 +1035,6 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             let doc_id = cur_doc.clone().unwrap();
                             let key = (doc_id.clone(), st.cur_page);
                             let tex = st.page_tex.get(&key).cloned();
-                            // page nav (nếu nhiều trang)
                             let page_count = cur_doc_meta.map(|d| d.page_count).unwrap_or(1).max(1);
                             if page_count > 1 {
                                 ui.horizontal(|ui| {
@@ -993,36 +1043,35 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                     if ui.small_button("▶").clicked() && st.cur_page < page_count - 1 { st.cur_page += 1; }
                                 });
                             }
-                            egui::ScrollArea::vertical().id_source("recon_right")
+                            // tính kích thước hiển thị TRƯỚC scroll (zoom theo pane width)
+                            let pane_w = (ui.available_width() - 6.0).max(120.0);
+                            egui::ScrollArea::both().id_source("recon_right")
                                 .auto_shrink([false, false]).show(ui, |ui| {
                                 match tex {
                                     Some(tex) => {
                                         let nat = tex.size_vec2();
-                                        let disp_w = (ui.available_width() - 4.0).max(100.0);
+                                        let disp_w = pane_w * st.zoom;
                                         let scale = disp_w / nat.x.max(1.0);
                                         let disp = egui::vec2(disp_w, nat.y * scale);
                                         let sized = egui::load::SizedTexture::new(tex.id(), disp);
                                         let img = ui.add(egui::Image::new(sized));
-                                        // Copy dữ liệu highlight ra (kết thúc mượn st.hi) nếu field
-                                        // đang chọn thuộc đúng doc+page này.
                                         let hi_data = st.hi.as_ref()
                                             .filter(|h| h.doc == doc_id && h.page == st.cur_page)
                                             .map(|h| (h.bbox, h.started));
                                         if let Some((bbox, started)) = hi_data {
                                             let [bx, by, bw, bh] = bbox;
+                                            // khung TO hơn bbox 1 chút + viền dày, nền nhạt (ko che chữ)
+                                            let pad = 5.0_f32;
                                             let hr = egui::Rect::from_min_size(
-                                                img.rect.min + egui::vec2(bx as f32 * scale, by as f32 * scale),
-                                                egui::vec2(bw as f32 * scale, bh as f32 * scale));
+                                                img.rect.min + egui::vec2(bx as f32 * scale - pad, by as f32 * scale - pad),
+                                                egui::vec2(bw as f32 * scale + pad * 2.0, bh as f32 * scale + pad * 2.0));
                                             let t = started.elapsed().as_secs_f32();
-                                            let pulse = if t < 1.6 {
-                                                (0.35 + 0.35 * (t * 6.0).sin().abs()).clamp(0.0, 0.7)
-                                            } else { 0.25 };
-                                            let fill = Color32::from_rgba_unmultiplied(46, 180, 90,
-                                                (pulse * 255.0) as u8);
-                                            ui.painter_at(img.rect).rect(hr, 2.0, fill,
-                                                egui::Stroke::new(2.0, Color32::from_rgb(30, 150, 70)));
+                                            let a = if t < 1.8 { (0.10 + 0.10 * (t * 5.0).sin().abs()).clamp(0.0, 0.22) } else { 0.08 };
+                                            let fill = Color32::from_rgba_unmultiplied(70, 200, 110, (a * 255.0) as u8);
+                                            ui.painter_at(img.rect).rect(hr, 3.0_f32, fill,
+                                                egui::Stroke::new(3.0_f32, Color32::from_rgb(20, 160, 70)));
                                             if st.scroll_once {
-                                                ui.scroll_to_rect(hr, Some(egui::Align::Center));
+                                                ui.scroll_to_rect(hr.expand(40.0), Some(egui::Align::Center));
                                                 st.scroll_once = false;
                                             }
                                         }
@@ -1041,18 +1090,17 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                         Some("text") => {
                             ui.add_space(20.0);
                             ui.colored_label(light_muted,
-                                "Chứng từ dạng văn bản (Thông báo hàng đến) — không có ảnh để highlight.");
+                                "Chứng từ dạng văn bản — chưa render được ảnh (convert PDF lỗi).");
                         }
                         _ => {
                             ui.add_space(20.0);
                             ui.colored_label(light_muted, "Chọn một chứng từ để xem, hoặc click field bên trái.");
                         }
                     }
-                }
+                });
             });
         });
 
-    // Request ảnh trang hiện tại nếu thiếu (ngoài closure để mượn app).
     if open {
         if want_page.is_none() {
             if let Some(doc) = st.cur_doc.clone() {
@@ -1063,13 +1111,59 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 if is_pdf && !st.page_tex.contains_key(&key) { want_page = Some(key); }
             }
         }
-        let animating = st.hi.as_ref().map_or(false, |h| h.started.elapsed().as_secs_f32() < 1.6);
+        let animating = st.hi.as_ref().map_or(false, |h| h.started.elapsed().as_secs_f32() < 1.9);
         app.reconcile_state = Some(st);
         if let Some((d, p)) = want_page { app.request_reconcile_page(&d, p); }
         if animating { ctx.request_repaint(); }
     } else {
         app.reconcile_state = None;
     }
+}
+
+/// 1 dòng bảng hàng hóa (header nếu it=None). Trả response click.
+fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RItem>,
+                  selected: bool, text_col: Color32, muted: Color32, header: bool) -> egui::Response {
+    let h = if header { 24.0_f32 } else { 30.0_f32 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(full_w, h), egui::Sense::click());
+    let p = ui.painter_at(rect);
+    let bg = if header { Color32::from_rgb(238, 241, 246) }
+             else if selected { Color32::from_rgb(235, 242, 252) }
+             else if resp.hovered() { Color32::from_rgb(246, 248, 250) }
+             else { Color32::TRANSPARENT };
+    p.rect_filled(rect, 3.0_f32, bg);
+    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
+        egui::Stroke::new(0.5_f32, Color32::from_rgb(228, 231, 236)));
+    // cột: STT | Part number | Mô tả | SL | Trị giá | X.xứ
+    let cols = [0.0_f32, 0.07, 0.34, 0.66, 0.78, 0.92, 1.0];
+    let xs: Vec<f32> = cols.iter().map(|c| rect.left() + full_w * *c).collect();
+    let font = egui::FontId::proportional(if header { 10.5 } else { 11.5 });
+    let col = if header { muted } else { text_col };
+    let cy = rect.center().y;
+    let cell = |p: &egui::Painter, i: usize, s: &str, strong: bool| {
+        let w = xs[i + 1] - xs[i] - 8.0;
+        let maxc = (w / 6.2) as usize;
+        let t = recon_trunc(s, maxc.max(2));
+        let f = if strong { egui::FontId::proportional(if header {10.5} else {11.5}) } else { font.clone() };
+        p.text(egui::pos2(xs[i] + 4.0, cy), egui::Align2::LEFT_CENTER, &t, f,
+            if strong { col } else { col });
+    };
+    if header {
+        for (i, s) in ["#", "Part number", "Mô tả hàng", "SL", "Trị giá", "X.xứ"].iter().enumerate() {
+            cell(&p, i, s, true);
+        }
+    } else if let Some(it) = it {
+        cell(&p, 0, &it.idx.to_string(), false);
+        cell(&p, 1, &it.part_number, true);
+        cell(&p, 2, &it.description, false);
+        cell(&p, 3, &it.so_luong, false);
+        cell(&p, 4, &it.tri_gia, false);
+        cell(&p, 5, &it.xuat_xu, false);
+        // chấm score ở mép phải
+        if let Some(sc) = it.score {
+            p.circle_filled(egui::pos2(rect.right() - 6.0, cy), 3.0, recon_score_color(sc));
+        }
+    }
+    resp
 }
 
 /// Patch 37.63.6: Popup confirm xóa — hiện khi bấm nút 🗑 Xóa.

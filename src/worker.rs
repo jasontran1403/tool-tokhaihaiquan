@@ -1514,7 +1514,7 @@ fn handle_ecus_stage(
         let inv_no_c = inv.invoice_no.clone();
         let total_c = total;
         let idx_c = idx + 1;
-        let inv_id_c = inv.id;
+        let _inv_id_c = inv.id;
         let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let step_counter_c = step_counter.clone();
         let progress_cb = move |step: &str, pct: f32| {
