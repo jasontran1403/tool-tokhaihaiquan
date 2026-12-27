@@ -95,6 +95,9 @@ pub struct UserInvoiceRow {
     // Patch 37.63.31: số tờ khai sau khi WORKER tạo xong (null nếu chưa).
     #[serde(default)]
     pub so_to_khai: Option<String>,
+    // HANDOFF v5 (M4): invoice đang bị khóa (đã bấm Tạo tờ khai, trong queue/đang chạy).
+    #[serde(default)]
+    pub locked_for_processing: bool,
     // Patch 37.63.7: field runtime (không từ backend, update bởi WS)
     #[serde(default)]
     pub current_step: Option<String>,
@@ -819,6 +822,61 @@ impl ApiClient {
         Ok(())
     }
 
+    // ═══════════ HANDOFF v5 (M1 — R-M1-2): upload master data ═══════════
+
+    /// Upload 1 file master data (xlsx/xlsb/xls/xlsm) kèm loại ("nhap"|"xuat").
+    /// POST /api/master_data/upload (multipart: type + file).
+    pub fn upload_master_data(&self, md_type: &str, path: &Path) -> Result<MasterUploadResult> {
+        let url = format!("{}/api/master_data/upload", self.base_url);
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "master.xlsx".into());
+        let bytes = std::fs::read(path).map_err(|e| anyhow!("Không đọc được file: {}", e))?;
+        let mime = guess_mime(&file_name);
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("type", md_type.to_string())
+            .part("file", reqwest::blocking::multipart::Part::bytes(bytes)
+                .file_name(file_name).mime_str(mime)?);
+        let resp = self.with_auth(self.http.post(&url).timeout(UPLOAD_TIMEOUT).multipart(form))
+            .send().map_err(|e| anyhow!("Upload master fail: {}", e))?;
+        if let Some(e) = Self::check_unauthorized(&resp) { return Err(e); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Backend HTTP {} - {}", resp.status(), resp.text().unwrap_or_default()));
+        }
+        let api: GenericApiResponse<MasterUploadResult> = resp.json()
+            .map_err(|e| anyhow!("Parse JSON lỗi: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
+    }
+
+    // ═══════════ HANDOFF v5 (M4 — R-M4-4/R-M4-7): create / stop tờ khai ═══════════
+
+    /// USER bấm "Tạo tờ khai": POST /api/user/create_tokhai {invoice_ids}.
+    pub fn create_tokhai(&self, invoice_ids: &[i64]) -> Result<CreateTokhaiResult> {
+        let url = format!("{}/api/user/create_tokhai", self.base_url);
+        let body = serde_json::json!({ "invoice_ids": invoice_ids });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<CreateTokhaiResult> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
+    }
+
+    /// USER bấm "Ngưng": POST /api/user/stop_tokhai {invoice_nos}. Trả về số tờ rollback.
+    pub fn stop_tokhai(&self, invoice_nos: &[String]) -> Result<i64> {
+        let url = format!("{}/api/user/stop_tokhai", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let n = api.data.and_then(|d| d.get("rolled_back").and_then(|v| v.as_i64())).unwrap_or(0);
+        Ok(n)
+    }
+
     /// Tổng quan: unread + processing — dùng cho badge ngắn gọn.
     pub fn get_summary(&self) -> Result<UserSummary> {
         let url = format!("{}/api/user/me/summary", self.base_url);
@@ -838,6 +896,28 @@ struct GenericApiResponse<T> {
     success: bool,
     message: Option<String>,
     data: Option<T>,
+}
+
+// ───────── HANDOFF v5 (M1): kết quả upload master data ─────────
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct MasterUploadResult {
+    #[serde(default)] pub inserted: i64,
+    #[serde(default)] pub updated: i64,
+    #[serde(default)] pub errors: Vec<String>,
+}
+
+// ───────── HANDOFF v5 (M4): kết quả create tờ khai ─────────
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct CreateTokhaiResult {
+    #[serde(default)] pub queued: i64,
+    #[serde(default)] pub queued_nos: Vec<String>,
+    #[serde(default)] pub skipped: Vec<CreateTokhaiSkip>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct CreateTokhaiSkip {
+    pub invoice_no: String,
+    pub reason: String,
 }
 
 /// Convert ExtraFile (DB storage) → BatchFile (upload) for IMPORT.

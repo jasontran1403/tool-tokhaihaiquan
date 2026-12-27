@@ -1,19 +1,28 @@
 //! Scan 1 folder được user drop vào.
 //! Mỗi folder con = 1 invoice = 1 bộ hồ sơ.
 //!
+//! ─────────── Rework M2 (HANDOFF v5) ───────────
+//!  - BỎ yêu cầu file xlsx "HANG NHAP/HANG XUAT" (tool tự build từ invoice + master_data).
+//!    Folder hợp lệ chỉ cần: Invoice + (tùy loại) AWB / Thông báo hàng đến.
+//!  - Mã loại hình DETECT TỪ TÊN FOLDER (không còn lấy từ tên file xlsx):
+//!      format "<mã folder> - AWB <số AWB> - <mã loại hình>"  (vd "LG26122109 - AWB 1397407631 - E11")
+//!      → split " - ", phần CUỐI = mã loại hình.
+//!      · >3 phần → vẫn lấy phần cuối + WARNING (vẫn cho upload).
+//!      · không tách được mã → folder INVALID (bỏ khỏi batch upload).
+//!  - Loại (nhập/xuất) do USER chọn ở popup (dropdown) — KHÔNG auto-detect từ mã loại hình.
+//!
 //! ─────────── EXPORT folder con ───────────
-//!  - 1 file PDF merged (tên = số invoice, VD: 13774357.pdf)
-//!  - 1 file "HANG XUAT *.xlsx"
+//!  - 1 file PDF (Invoice merged, tên = số invoice VD 13774357.pdf)
 //!
-//! ─────────── IMPORT folder con (Patch 37.32) ───────────
-//!  - 1 file "*_SCI.pdf"        → Commercial Invoice → MAIN pdf + derive invoice_no
-//!  - 1 file "*AWB*.pdf"        → Airway Bill
-//!  - 1 file "*TBHD*" / "thong bao hang den*"  (.docx/.doc/.pdf) → Arrival Notice
-//!  - 1 file "HANG NHAP_<CODE>_*.xlsx" → ma_loai_hinh (CODE) + template import
+//! ─────────── IMPORT folder con ───────────
+//!  - 1 file "*_SCI.pdf"  → Commercial Invoice → MAIN pdf + derive invoice_no
+//!  - 1 file "*AWB*.pdf"  → Airway Bill
+//!  - 1 file "*TBHD*" / "thong bao hang den*" (.docx/.doc/.pdf) → Arrival Notice
 //!
-//! Nếu folder không đủ file hợp lệ → đưa vào `invalid`.
+//! Nếu folder không đủ file hợp lệ HOẶC không parse được mã loại hình → đưa vào `invalid`.
 
-use crate::models::{Carrier, ExtraFile, FileRole, FlowType, ScanError, ScanResult, ScannedFolder};
+use crate::models::{Carrier, ExtraFile, FileRole, FlowType, LogLevel, ScanError, ScanResult,
+                    ScannedFolder};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -62,7 +71,7 @@ fn is_junk_file(name_lc: &str) -> bool {
         || name_lc.starts_with("~$") || name_lc.ends_with(".tmp") || name_lc.starts_with(".")
 }
 
-/// Patch 37.63.4: Strip dấu tiếng Việt + lowercase để match tên file lộn xộn.
+/// Strip dấu tiếng Việt + lowercase để match tên file lộn xộn.
 /// "Thông báo hàng đến" → "thong bao hang den", "TBHĐ" → "tbhd".
 pub fn normalize_vn(s: &str) -> String {
     s.chars().map(|c| match c {
@@ -81,6 +90,55 @@ pub fn normalize_vn(s: &str) -> String {
     }).collect()
 }
 
+/// Kết quả parse mã loại hình từ tên folder.
+#[derive(Debug, Clone, Default)]
+pub struct FolderCode {
+    /// Mã loại hình (uppercase) nếu tách được, None nếu sai format.
+    pub code: Option<String>,
+    /// Cảnh báo (vd folder >3 phần) — vẫn cho upload.
+    pub warning: Option<String>,
+}
+
+/// Parse mã loại hình từ TÊN FOLDER theo format:
+///   "<mã folder> - AWB <số AWB> - <mã loại hình>"  (vd "LG26122109 - AWB 1397407631 - E11").
+///
+/// Quy tắc (HANDOFF v5 §Upload):
+///   - Split theo " - ", bỏ phần rỗng, lấy phần CUỐI làm mã loại hình.
+///   - Cần ≥2 phần (có separator " - ") và phần cuối giống mã loại hình (vd E11/E42/B11/G21).
+///   - >3 phần → vẫn lấy phần cuối + set `warning`.
+///   - Không tách được mã (không có separator / phần cuối không hợp lệ) → `code = None`.
+pub fn parse_ma_loai_hinh_from_folder(folder_name: &str) -> FolderCode {
+    let parts: Vec<&str> = folder_name
+        .split(" - ")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return FolderCode::default(); // không có separator " - " → không tách được mã
+    }
+    let last = *parts.last().unwrap();
+    // Mã loại hình: bỏ mọi khoảng trắng nội bộ, uppercase.
+    let token: String = last.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    // Validate dạng mã loại hình ECUS: bắt đầu bằng chữ, 2..=6 ký tự alnum, có ít nhất 1 chữ số.
+    // Khớp E11 / E15 / E42 / E52 / B11 / G21 ... loại trừ chuỗi chữ thuần hay số thuần.
+    let valid = (2..=6).contains(&token.len())
+        && token.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && token.chars().all(|c| c.is_ascii_alphanumeric())
+        && token.chars().any(|c| c.is_ascii_digit());
+    if !valid {
+        return FolderCode::default();
+    }
+    let warning = if parts.len() > 3 {
+        Some(format!(
+            "Tên folder có {} phần (chuẩn 3: '<mã> - AWB <số> - <mã loại hình>') — lấy mã loại hình phần cuối = {}",
+            parts.len(), token
+        ))
+    } else {
+        None
+    };
+    FolderCode { code: Some(token), warning }
+}
+
 fn scan_one_leaf(
     folder: &Path,
     flow: FlowType,
@@ -93,7 +151,8 @@ fn scan_one_leaf(
     }
 }
 
-// ───────────────── EXPORT (giữ nguyên logic cũ) ─────────────────
+// ───────────────── EXPORT ─────────────────
+// Rework M2: chỉ cần Invoice (PDF). KHÔNG còn yêu cầu xlsx "HANG XUAT".
 fn scan_leaf_export(
     folder: &Path,
     valid: &mut Vec<ScannedFolder>,
@@ -104,7 +163,6 @@ fn scan_leaf_export(
     let folder_path = folder.to_string_lossy().to_string();
 
     let mut pdf: Option<PathBuf> = None;
-    let mut xlsx: Option<PathBuf> = None;
     let mut total_size: u64 = 0;
 
     for e in WalkDir::new(folder).max_depth(2).into_iter().flatten() {
@@ -114,82 +172,26 @@ fn scan_leaf_export(
         if is_junk_file(&name) { continue; }
         total_size += e.metadata().map(|m| m.len()).unwrap_or(0);
 
+        // Invoice = file PDF đầu tiên (bỏ qua file xlsx danh sách hàng — tool tự build).
         if name.ends_with(".pdf") && pdf.is_none() {
             pdf = Some(path.to_path_buf());
-        } else if name.ends_with(".xlsx") && name.contains("hang xuat") && xlsx.is_none() {
-            xlsx = Some(path.to_path_buf());
         }
     }
 
-    // Patch 37.63.4: Strict — cần CẢ 2 file. Thiếu file nào → list cụ thể.
+    // Validate file: cần Invoice (PDF).
     let mut missing: Vec<&str> = Vec::new();
-    if pdf.is_none() { missing.push("Invoice"); }
-    if xlsx.is_none() { missing.push("Danh sách hàng"); }
-    if !missing.is_empty() {
-        invalid.push(ScanError {
-            folder_name, folder_path,
-            reason: format!("Thiếu file: {}", missing.join(", ")),
-        });
-        return;
-    }
-    let pdf_path = pdf.unwrap();
+    if pdf.is_none() { missing.push("Invoice (PDF)"); }
 
-    let tentative_invoice_no = pdf_path.file_stem().map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| folder_name.clone());
-
-    let carrier_from_name = Carrier::from_str(&folder_name);
-    let carrier = if carrier_from_name != Carrier::Unknown {
-        carrier_from_name
-    } else {
-        detect_carrier_from_pdf(&pdf_path)
-    };
-
-    valid.push(ScannedFolder {
-        folder_name, folder_path,
-        pdf_path: pdf_path.to_string_lossy().to_string(),
-        xlsx_path: xlsx.map(|p| p.to_string_lossy().to_string()),
-        tentative_invoice_no, carrier,
-        total_size_bytes: total_size,
-        extra_files: vec![],
-        ma_loai_hinh: None,
-    });
+    // Validate mã loại hình từ TÊN FOLDER.
+    let folder_code = parse_ma_loai_hinh_from_folder(&folder_name);
+    finish_leaf(
+        folder_name, folder_path, flow_pdf(pdf), None, vec![],
+        total_size, missing, folder_code, FlowType::Export, valid, invalid,
+    );
 }
 
-// ───────────────── IMPORT (Patch 37.32) ─────────────────
-
-/// Parse mã loại hình từ tên file xlsx: "HANG NHAP_E11_..." / "HANGNHAP E11..." → "E11".
-/// Return uppercase CODE hoặc None nếu không match.
-pub fn parse_ma_loai_hinh(filename: &str) -> Option<String> {
-    // Chuẩn hoá: lowercase, bỏ "hang nhap" / "hangnhap" prefix, lấy token đầu tiên.
-    let lc = filename.to_lowercase();
-    let stripped = if let Some(rest) = lc.strip_prefix("hang nhap") {
-        rest
-    } else if let Some(rest) = lc.strip_prefix("hangnhap") {
-        rest
-    } else if let Some(rest) = lc.strip_prefix("hang_nhap") {
-        rest
-    } else {
-        return None;
-    };
-    // Bỏ ký tự separator đầu (_ / - / space)
-    let trimmed = stripped.trim_start_matches(|c: char| c == '_' || c == '-' || c == ' ');
-    // Lấy token alphanumeric đầu tiên
-    let end = trimmed.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(trimmed.len());
-    let token = &trimmed[..end];
-    if token.is_empty() { None } else { Some(token.to_uppercase()) }
-}
-
-fn strip_sci_suffix(stem: &str) -> String {
-    // Case-insensitive strip trailing "_SCI" / "_sci"
-    if stem.len() >= 4 {
-        let (head, tail) = stem.split_at(stem.len() - 4);
-        if tail.eq_ignore_ascii_case("_sci") {
-            return head.to_string();
-        }
-    }
-    stem.to_string()
-}
-
+// ───────────────── IMPORT ─────────────────
+// Rework M2: cần SCI + AWB + Thông báo hàng đến. KHÔNG còn yêu cầu xlsx "HANG NHAP".
 fn scan_leaf_import(
     folder: &Path,
     valid: &mut Vec<ScannedFolder>,
@@ -202,8 +204,6 @@ fn scan_leaf_import(
     let mut sci: Option<PathBuf> = None;
     let mut awb: Option<PathBuf> = None;
     let mut notice: Option<PathBuf> = None;
-    let mut xlsx: Option<PathBuf> = None;
-    let mut ma_loai_hinh: Option<String> = None;
     let mut total_size: u64 = 0;
 
     for e in WalkDir::new(folder).max_depth(2).into_iter().flatten() {
@@ -211,19 +211,12 @@ fn scan_leaf_import(
         let path = e.path();
         let name_orig = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let name = name_orig.to_lowercase();
-        // Patch 37.63.4: normalize bỏ dấu để match TBHĐ/Thông báo hàng đến...
         let name_vn = normalize_vn(&name_orig);
         if is_junk_file(&name) { continue; }
         total_size += e.metadata().map(|m| m.len()).unwrap_or(0);
 
-        // xlsx: HANG NHAP → parse ma_loai_hinh
-        if name.ends_with(".xlsx") && (name_vn.starts_with("hang nhap")
-                                       || name_vn.starts_with("hangnhap")
-                                       || name_vn.starts_with("hang_nhap")) {
-            if xlsx.is_none() { xlsx = Some(path.to_path_buf()); }
-            if ma_loai_hinh.is_none() {
-                ma_loai_hinh = parse_ma_loai_hinh(&name_orig);
-            }
+        // Bỏ qua mọi file xlsx (không còn dùng file "HANG NHAP" của user).
+        if name.ends_with(".xlsx") || name.ends_with(".xls") || name.ends_with(".xlsm") {
             continue;
         }
 
@@ -242,46 +235,23 @@ fn scan_leaf_import(
             }
         }
 
-        // PDF: phân vào SCI / AWB (không fallback — strict)
+        // PDF: phân vào SCI / AWB (strict — các PDF khác bỏ qua).
         if name.ends_with(".pdf") {
             if name.contains("_sci") || name.ends_with("sci.pdf") {
                 if sci.is_none() { sci = Some(path.to_path_buf()); }
             } else if name.contains("awb") || name.contains("waybill") {
                 if awb.is_none() { awb = Some(path.to_path_buf()); }
             }
-            // Các PDF khác (ngoài SCI/AWB) → bỏ qua (file rác)
         }
     }
 
-    // Patch 37.63.4: STRICT — cần ĐỦ 4 file. Thiếu file nào → list cụ thể bằng
-    // tên hiển thị user-friendly (VD "Thiếu file: Commercial Invoice, TBHĐ").
+    // Validate file: cần SCI + AWB + TBHĐ.
     let mut missing: Vec<&str> = Vec::new();
     if sci.is_none() { missing.push("Commercial Invoice"); }
     if awb.is_none() { missing.push("Airways Bill"); }
     if notice.is_none() { missing.push("TBHĐ"); }
-    if xlsx.is_none() { missing.push("Danh sách hàng nhập"); }
-    if !missing.is_empty() {
-        invalid.push(ScanError {
-            folder_name, folder_path,
-            reason: format!("Thiếu file: {}", missing.join(", ")),
-        });
-        return;
-    }
-    let main_pdf = sci.clone().unwrap();
 
-    // Derive invoice_no từ tên SCI: "B13770432_SCI.pdf" → "13770432"
-    // Patch 37.34: Chỉ giữ chữ số — Commercial Invoice Number trên SCI luôn là
-    // thuần số (vd "13770432"), prefix letter trong tên file chỉ là ký hiệu nội
-    // bộ phải bỏ trước khi lưu DB, để invoice_no khớp với giá trị AI đọc từ SCI.
-    let tentative_invoice_no = {
-        let stem = main_pdf.file_stem().map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| folder_name.clone());
-        let no_sci = strip_sci_suffix(&stem);
-        let digits_only: String = no_sci.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits_only.is_empty() { no_sci } else { digits_only }
-    };
-
-    // Build extra_files list (những file ngoài main_pdf)
+    // Build extras (AWB + NOTICE) nếu file có (chỉ khi folder còn tiếp tục hợp lệ).
     let mut extras: Vec<ExtraFile> = Vec::new();
     if let Some(ref awb_p) = awb {
         extras.push(ExtraFile { role: FileRole::Awb, path: awb_p.to_string_lossy().to_string() });
@@ -290,30 +260,105 @@ fn scan_leaf_import(
         extras.push(ExtraFile { role: FileRole::Notice, path: nt.to_string_lossy().to_string() });
     }
 
-    // Carrier: IMPORT thường DHL. Thử tên folder trước, fallback đọc text PDF AWB.
+    // Validate mã loại hình từ TÊN FOLDER (KHÔNG còn lấy từ tên xlsx).
+    let folder_code = parse_ma_loai_hinh_from_folder(&folder_name);
+    finish_leaf(
+        folder_name, folder_path, sci, awb, extras,
+        total_size, missing, folder_code, FlowType::Import, valid, invalid,
+    );
+}
+
+/// Dùng lại cho export: wrap option pdf để truyền cùng chữ ký `finish_leaf`.
+#[inline]
+fn flow_pdf(pdf: Option<PathBuf>) -> Option<PathBuf> { pdf }
+
+/// Hoàn tất 1 leaf: tổng hợp lỗi file + lỗi mã loại hình → push vào valid/invalid.
+#[allow(clippy::too_many_arguments)]
+fn finish_leaf(
+    folder_name: String,
+    folder_path: String,
+    main_pdf: Option<PathBuf>,
+    awb_for_carrier: Option<PathBuf>,
+    extras: Vec<ExtraFile>,
+    total_size: u64,
+    mut missing: Vec<&str>,
+    folder_code: FolderCode,
+    flow: FlowType,
+    valid: &mut Vec<ScannedFolder>,
+    invalid: &mut Vec<ScanError>,
+) {
+    // Gom lý do loại folder: thiếu file + sai format tên folder (không có mã loại hình).
+    let mut reasons: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        reasons.push(format!("Thiếu file: {}", missing.join(", ")));
+    }
+    if folder_code.code.is_none() {
+        reasons.push("Sai định dạng tên folder — không tách được mã loại hình \
+            (cần dạng \"<mã> - AWB <số> - <mã loại hình>\")".to_string());
+    }
+    if !reasons.is_empty() {
+        invalid.push(ScanError {
+            folder_name: folder_name.clone(),
+            folder_path,
+            reason: reasons.join(" · "),
+        });
+        return;
+    }
+    missing.clear(); // đã hợp lệ
+
+    // Cảnh báo tên folder >3 phần — vẫn upload, log ra panel trước khi add.
+    if let Some(w) = &folder_code.warning {
+        crate::models::ui_log(LogLevel::Warn, format!("⚠ {}: {}", folder_name, w));
+    }
+
+    let main_pdf = main_pdf.unwrap();
+
+    // invoice_no:
+    //   EXPORT → file_stem của PDF.
+    //   IMPORT → strip "_SCI" + chỉ giữ chữ số (invoice number trên SCI thuần số).
+    let tentative_invoice_no = match flow {
+        FlowType::Export => main_pdf.file_stem().map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| folder_name.clone()),
+        FlowType::Import => {
+            let stem = main_pdf.file_stem().map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| folder_name.clone());
+            let no_sci = strip_sci_suffix(&stem);
+            let digits_only: String = no_sci.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits_only.is_empty() { no_sci } else { digits_only }
+        }
+    };
+
+    // Carrier: thử tên folder trước, fallback đọc text PDF (AWB nếu có, else main).
     let carrier_from_name = Carrier::from_str(&folder_name);
     let carrier = if carrier_from_name != Carrier::Unknown {
         carrier_from_name
-    } else if let Some(ref awb_p) = awb {
+    } else if let Some(ref awb_p) = awb_for_carrier {
         detect_carrier_from_pdf(awb_p)
     } else {
         detect_carrier_from_pdf(&main_pdf)
     };
 
-    // Patch 37.63.4: 4-file strict → không còn warning thiếu file (đã validate ở trên)
-    if ma_loai_hinh.is_none() {
-        tracing::warn!("IMPORT {}: không parse được mã loại hình từ tên xlsx (cần 'HANG NHAP_XXX_...')", folder_name);
-    }
-
     valid.push(ScannedFolder {
-        folder_name, folder_path,
+        folder_name,
+        folder_path,
         pdf_path: main_pdf.to_string_lossy().to_string(),
-        xlsx_path: xlsx.map(|p| p.to_string_lossy().to_string()),
-        tentative_invoice_no, carrier,
+        xlsx_path: None, // tool tự build HANG NHAP/XUAT.xlsx — không lấy từ folder user
+        tentative_invoice_no,
+        carrier,
         total_size_bytes: total_size,
         extra_files: extras,
-        ma_loai_hinh,
+        ma_loai_hinh: folder_code.code, // từ TÊN FOLDER
     });
+}
+
+fn strip_sci_suffix(stem: &str) -> String {
+    if stem.len() >= 4 {
+        let (head, tail) = stem.split_at(stem.len() - 4);
+        if tail.eq_ignore_ascii_case("_sci") {
+            return head.to_string();
+        }
+    }
+    stem.to_string()
 }
 
 /// Đọc nhanh text của PDF để phát hiện carrier.

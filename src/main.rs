@@ -13,6 +13,7 @@ mod automation;
 mod db;
 mod folder_scanner;
 mod hotkeys;
+mod master_modal; // HANDOFF v5 (M1): modal Quản lý Master Data
 mod models;
 mod overlay;
 mod sysmon;

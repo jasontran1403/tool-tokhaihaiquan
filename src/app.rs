@@ -143,6 +143,13 @@ pub struct ToKhaiApp {
     // ─── Patch 37.63.12: USER auto-upload sau drop ───
     pub pending_user_auto_upload: Option<std::time::Instant>,
 
+    // ─── HANDOFF v5 (M1/M4): master data modal + trạng thái tạo tờ khai USER ───
+    /// Modal "Quản lý Master Data" (nút 🗂).
+    pub master_modal: crate::master_modal::MasterModalState,
+    /// USER đã bấm "Tạo tờ khai" và JOB đang chạy → khóa tick (R-M4-5).
+    /// Reset khi bấm Ngưng hoặc nhận EcusBatchDone.
+    pub user_job_active: bool,
+
     // ─── Patch 37.63.6: USER delete selection + shift-click anchor ───
     /// IDs invoice USER tick chọn để xóa.
     pub selected_user_delete: HashSet<i64>,
@@ -645,6 +652,8 @@ impl ToKhaiApp {
             last_user_sync_at: None,
             selected_worker_force: HashSet::new(),
             server_invoices: Vec::new(),
+            master_modal: crate::master_modal::MasterModalState::default(),
+            user_job_active: false,
             selected_user_delete: HashSet::new(),
             user_last_click_idx: None,
             pending_user_delete: None,
@@ -839,6 +848,10 @@ impl ToKhaiApp {
             .and_then(|a| a.user.role.clone())
             .map(|s| UiRole::from_str(&s))
             .unwrap_or(UiRole::User);
+        // HANDOFF v5 (M4): báo worker thread biết role (chỉ WORKER/ADMIN mới tự chạy ECUS
+        // khi nhận WS create_tokhai_request).
+        let is_worker = matches!(new_role, UiRole::Worker | UiRole::Admin);
+        self.worker.is_worker.store(is_worker, std::sync::atomic::Ordering::SeqCst);
         if new_role != self.ui_role {
             self.ui_role = new_role;
             tracing::info!("UI role: {}", new_role.label_vi());
@@ -1141,6 +1154,119 @@ impl ToKhaiApp {
             "▶ Scheduler bắt đầu — quét mỗi {} phút, mốc phút {}",
             delay_min, start_min
         ));
+    }
+
+    // ═══════════ HANDOFF v5 (M1 — R-M1-2): upload master data ═══════════
+    /// Bắt đầu upload file master (đã chọn trong modal) với loại md_type ("nhap"|"xuat").
+    /// Chạy trên thread riêng; kết quả về qua master_modal.rx.
+    pub fn start_master_upload(&mut self, md_type: &str) {
+        let Some(path) = self.master_modal.picked.clone() else { return; };
+        let Some(auth) = self.auth.clone() else {
+            self.master_modal.result = Some(Err("Chưa đăng nhập".into()));
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.master_modal.rx = Some(rx);
+        self.master_modal.busy = true;
+        self.master_modal.result = None;
+        let md_type = md_type.to_string();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<String, String> {
+                let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
+                api.set_token(Some(auth.token.clone()));
+                let res = api.upload_master_data(&md_type, &path).map_err(|e| e.to_string())?;
+                let mut s = format!("Đã thêm {}, cập nhật {}, lỗi {}",
+                    res.inserted, res.updated, res.errors.len());
+                if !res.errors.is_empty() {
+                    s.push_str("\n\nChi tiết lỗi (tối đa 20):\n");
+                    for e in res.errors.iter().take(20) {
+                        s.push('•'); s.push(' '); s.push_str(e); s.push('\n');
+                    }
+                }
+                Ok(s)
+            })();
+            let _ = tx.send(r);
+        });
+    }
+
+    // ═══════════ HANDOFF v5 (M4 — R-M4-4/R-M4-7): tạo / ngưng tờ khai ═══════════
+    /// USER bấm "Tạo tờ khai" cho các invoice đã tick.
+    pub fn action_user_create_tokhai(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let sel = self.selected_user_delete.clone();
+        if sel.is_empty() {
+            self.flash("Chưa chọn invoice nào để tạo tờ khai", Color32::from_rgb(230, 150, 60));
+            return;
+        }
+        // Tick ids → invoice_nos → backend ids (từ server_invoices; local id ≠ backend id).
+        let rows = self.display_rows();
+        let sel_nos: std::collections::HashSet<String> = rows.iter()
+            .filter(|r| sel.contains(&r.id))
+            .map(|r| r.invoice_no.clone()).filter(|s| !s.is_empty()).collect();
+        let ids: Vec<i64> = self.server_invoices.iter()
+            .filter(|r| sel_nos.contains(&r.invoice_no))
+            .map(|r| r.id).collect();
+        if ids.is_empty() {
+            self.push_log(LogLevel::Warn, "⚠ Không map được invoice với server — thử đồng bộ lại rồi tạo");
+            return;
+        }
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => { self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e)); return; }
+        };
+        api.set_token(Some(auth.token));
+        match api.create_tokhai(&ids) {
+            Ok(res) => {
+                self.user_job_active = res.queued > 0;
+                let mut msg = format!("✅ Đã gửi {} tờ khai cho worker", res.queued);
+                if !res.skipped.is_empty() {
+                    msg.push_str(&format!(" · bỏ qua {} thiếu dữ liệu", res.skipped.len()));
+                    for s in res.skipped.iter().take(10) {
+                        self.push_log(LogLevel::Warn,
+                            format!("⏭ Bỏ qua {}: {}", s.invoice_no, s.reason));
+                    }
+                }
+                self.push_log(LogLevel::Success, msg.clone());
+                self.flash(msg, Color32::from_rgb(90, 180, 110));
+                self.selected_user_delete.clear();
+                self.user_last_click_idx = None;
+                self.sync_user_state_once();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Tạo tờ khai lỗi: {}", e));
+                self.flash(format!("Lỗi tạo tờ khai: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
+    }
+
+    /// USER bấm "Ngưng" — ngưng JOB (tick rỗng = ngưng toàn bộ của user).
+    pub fn action_user_stop_tokhai(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let sel = self.selected_user_delete.clone();
+        let nos: Vec<String> = if sel.is_empty() {
+            Vec::new() // [] = ngưng toàn bộ
+        } else {
+            let rows = self.display_rows();
+            rows.iter().filter(|r| sel.contains(&r.id))
+                .map(|r| r.invoice_no.clone()).filter(|s| !s.is_empty()).collect()
+        };
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => { self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e)); return; }
+        };
+        api.set_token(Some(auth.token));
+        match api.stop_tokhai(&nos) {
+            Ok(n) => {
+                self.user_job_active = false;
+                self.push_log(LogLevel::Warn, format!("⏹ Đã ngưng — rollback {} tờ về chờ làm", n));
+                self.flash(format!("Đã ngưng, {} tờ về chờ làm", n), Color32::from_rgb(230, 160, 60));
+                self.sync_user_state_once();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Ngưng lỗi: {}", e));
+                self.flash(format!("Lỗi ngưng: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
     }
 
     /// Patch 37.63.6: USER user bấm nút Xóa → open confirm popup.
@@ -2092,6 +2218,8 @@ impl ToKhaiApp {
                     let is_me = self.auth.as_ref()
                         .map(|a| a.user.id == owner_id).unwrap_or(false);
                     if is_me && self.ui_role == UiRole::User {
+                        // HANDOFF v5 (M4): JOB xong → mở khóa tick lại.
+                        self.user_job_active = false;
                         // REPLACE popup cũ nếu còn — user yêu cầu modal mới luôn hiện thay cho cái cũ
                         self.ecus_batch_result_popup = Some(EcusBatchResult {
                             success_count, failed_count,

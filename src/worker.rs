@@ -65,6 +65,9 @@ pub struct Worker {
     /// Patch 37.63 Phase B: user_id của user đang login (để WS handler filter event).
     /// Set khi login xong, None khi logout. Nếu None → WS handler broadcast cho mọi event.
     pub user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>>,
+    /// HANDOFF v5 (M4): tool hiện đang ở role WORKER (hoặc ADMIN) — mới tự chạy ECUS khi
+    /// nhận WS create_tokhai_request. app.rs set theo role lúc login. Mặc định false (USER).
+    pub is_worker: Arc<AtomicBool>,
 }
 
 /// Patch 37.38: Kết quả của cancel action — UI dùng để log chính xác và refresh.
@@ -164,20 +167,23 @@ pub fn spawn() -> Worker {
     // Patch 37.63 Phase B: user_id handle (set khi login)
     let user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>> =
         std::sync::Arc::new(std::sync::RwLock::new(None));
+    // HANDOFF v5 (M4): role worker flag (set bởi app.rs lúc login).
+    let is_worker = Arc::new(AtomicBool::new(false));
 
     let overlay_clone = overlay.clone();
     let token_clone = token_handle.clone();
     let stopped_clone = stopped.clone();
     let active_clone = active_batch_ids.clone();
     let user_id_clone = user_id_handle.clone();
+    let is_worker_clone = is_worker.clone();
     // Patch 37.63.23: clone cmd_tx cho worker tự enqueue cmd mới (ví dụ DownloadAndRunEcus
     // sau khi tải xong file, self-enqueue WorkerCmd::Process để chạy pipeline ECUS).
     let cmd_tx_self = cmd_tx.clone();
     thread::Builder::new().name("worker".into())
-        .spawn(move || run_loop(cmd_rx, cmd_tx_self, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone, user_id_clone))
+        .spawn(move || run_loop(cmd_rx, cmd_tx_self, msg_tx, overlay_clone, token_clone, stopped_clone, active_clone, user_id_clone, is_worker_clone))
         .expect("spawn worker");
 
-    Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids, user_id_handle }
+    Worker { cmd_tx, msg_rx, overlay, token_handle, stopped, active_batch_ids, user_id_handle, is_worker }
 }
 
 fn run_loop(
@@ -189,6 +195,7 @@ fn run_loop(
     stopped: Arc<AtomicBool>,
     active_batch_ids: Arc<Mutex<HashSet<i64>>>,
     user_id_handle: std::sync::Arc<std::sync::RwLock<Option<i64>>>,
+    is_worker: Arc<AtomicBool>,
 ) {
     let db = match Db::open() {
         Ok(d) => d,
@@ -220,6 +227,11 @@ fn run_loop(
         let msg_tx = msg_tx.clone();
         let hub = ws_hub.clone();
         let user_id_handle_ws = user_id_handle.clone();
+        // HANDOFF v5 (M4): ws-handler cần enqueue cmd + đọc role + set stopped khi
+        // nhận create_tokhai_request / stop_tokhai từ backend.
+        let cmd_tx_ws = cmd_tx_self.clone();
+        let is_worker_ws = is_worker.clone();
+        let stopped_ws = stopped.clone();
         thread::Builder::new().name("ws-handler".into()).spawn(move || {
             while let Ok(ev) = ws_rx.recv() {
                 tracing::debug!("WS event: {:?}", ev);
@@ -318,6 +330,44 @@ fn run_loop(
                         first_error_message: ev.first_error_message.clone(),
                         total_ms: ev.total_ms.unwrap_or(0),
                     });
+                    continue;
+                }
+
+                // ───── HANDOFF v5 (M4): USER bấm "Tạo tờ khai" → WORKER chạy ECUS ─────
+                if ev.event == "create_tokhai_request" {
+                    if is_worker_ws.load(Ordering::SeqCst) {
+                        let nos = ev.invoice_nos.clone().unwrap_or_default();
+                        // Map invoice_no (backend) → local SQLite id (local ID ≠ backend ID).
+                        let local_ids: Vec<i64> = match Db::open() {
+                            Ok(dbx) => dbx.list_all_rows().unwrap_or_default().into_iter()
+                                .filter(|r| nos.contains(&r.invoice_no))
+                                .map(|r| r.id).collect(),
+                            Err(_) => Vec::new(),
+                        };
+                        if !local_ids.is_empty() {
+                            stopped_ws.store(false, Ordering::SeqCst);
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("📥 Nhận lệnh tạo tờ khai: {} invoice → tải file + chạy ECUS",
+                                    local_ids.len()) });
+                            let _ = cmd_tx_ws.send(WorkerCmd::DownloadAndRunEcus(local_ids));
+                        } else {
+                            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("Nhận create_tokhai_request nhưng chưa map được invoice local: {:?}", nos) });
+                        }
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
+                // ───── HANDOFF v5 (M4): USER bấm "Ngưng" → WORKER ngưng JOB ─────
+                if ev.event == "stop_tokhai" {
+                    if is_worker_ws.load(Ordering::SeqCst) {
+                        stopped_ws.store(true, Ordering::SeqCst);
+                        let _ = cmd_tx_ws.send(WorkerCmd::StopAll);
+                        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                            message: "⏹ Nhận lệnh NGƯNG tạo tờ khai từ USER — dừng JOB".to_string() });
+                    }
+                    hub.deliver(ev);
                     continue;
                 }
 
@@ -574,18 +624,15 @@ fn run_loop(
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
                     message: "🔎 Scheduler scan START — tìm invoice chưa xử lý...".into() });
 
-                // Patch 37.63.27: scheduler job thực sự:
-                //  1) Invoice status=Uploaded → gửi WorkerTriggerSubmit (backend submit AI)
-                //  2) Invoice status=Ready → gửi DownloadAndRunEcus (ECUS automation)
-                // Fire-and-forget: scheduler job xong ngay sau khi gửi cmd.
-                // AI xong (async) sẽ bắn BatchDoneSyncHint → app auto tiếp tục cho ready.
+                // HANDOFF v5 (M4 — R-M4-2): scheduler CHỈ scan + gửi AI.
+                //   - Invoice status=Uploaded → WorkerTriggerSubmit (backend submit AI).
+                //   - BỎ auto tạo tờ khai: invoice status=Ready KHÔNG còn tự chạy ECUS nữa;
+                //     USER chủ động bấm "Tạo tờ khai" (WS create_tokhai_request → ECUS).
                 let rows = db.list_all_rows().unwrap_or_default();
                 let uploaded_nos: Vec<String> = rows.iter()
                     .filter(|r| r.status == InvoiceStatus::Uploaded)
                     .map(|r| r.invoice_no.clone()).collect();
-                let ready_ids: Vec<i64> = rows.iter()
-                    .filter(|r| r.status == InvoiceStatus::Ready)
-                    .map(|r| r.id).collect();
+                let n_ready = rows.iter().filter(|r| r.status == InvoiceStatus::Ready).count();
                 let xk = rows.iter().filter(|r|
                     r.flow == FlowType::Export
                     && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
@@ -599,16 +646,12 @@ fn run_loop(
                 });
 
                 let n_upl = uploaded_nos.len();
-                let n_ready = ready_ids.len();
                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                    message: format!("⚙ Scheduler quét: {} upload cần submit AI, {} ready cần tạo tờ khai",
+                    message: format!("⚙ Scheduler quét: {} upload cần submit AI, {} ready (chờ USER bấm Tạo tờ khai)",
                         n_upl, n_ready) });
 
                 if n_upl > 0 {
                     let _ = cmd_tx_self.send(WorkerCmd::WorkerTriggerSubmit(uploaded_nos));
-                }
-                if n_ready > 0 {
-                    let _ = cmd_tx_self.send(WorkerCmd::DownloadAndRunEcus(ready_ids));
                 }
 
                 finish_scheduler_job(&msg_tx);
