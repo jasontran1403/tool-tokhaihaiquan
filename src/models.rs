@@ -634,3 +634,65 @@ pub fn ui_log(level: LogLevel, message: impl Into<String>) {
 pub fn ui_log_info(message: impl Into<String>) {
     ui_log(LogLevel::Info, message);
 }
+
+// ───────────────────────── HANDOFF v5: ĐỐI CHIẾU ─────────────────────────
+// Mirror của backend ReconcileModel (GET /api/user/reconcile/{invoiceNo}).
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ReconcileModel {
+    #[serde(default)] pub invoice_no: String,
+    #[serde(default)] pub flow: String,
+    #[serde(default)] pub folder_name: String,
+    #[serde(default)] pub has_ai_data: bool,
+    #[serde(default)] pub docs: Vec<RDoc>,
+    #[serde(default)] pub sections: Vec<RSection>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RDoc {
+    #[serde(default)] pub id: String,
+    #[serde(default)] pub label: String,
+    #[serde(default)] pub kind: String,          // pdf | text
+    #[serde(default)] pub page_count: i32,
+    #[serde(default)] pub page_sizes: Vec<[i32; 2]>, // [w_px, h_px] @150 DPI
+    #[serde(default)] pub has_text: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RSection {
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub fields: Vec<RField>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RField {
+    #[serde(default)] pub key: String,
+    #[serde(default)] pub label: String,
+    #[serde(default)] pub value: String,
+    #[serde(default)] pub source: String,        // fixed|rule|extract|manual|history|ai
+    #[serde(default)] pub note: Option<String>,
+    #[serde(default)] pub score: Option<i32>,
+    #[serde(default)] pub doc: Option<String>,    // SCI|AWB|NOTICE|MAIN
+    #[serde(default)] pub page: Option<i32>,
+    #[serde(default)] pub bbox: Option<[i32; 4]>, // [x,y,w,h] px @150 DPI
+    #[serde(default)] pub alts: Option<Vec<String>>,
+}
+
+impl RField {
+    /// Nhãn badge nguồn + màu gợi ý (theo ảnh 2).
+    pub fn source_label(&self) -> &'static str {
+        match self.source.as_str() {
+            "fixed" => "Cố định",
+            "rule" => "Quy tắc",
+            "extract" => "Khi tạo extract",
+            "manual" => "Cần nhập",
+            "history" => "Lịch sử",
+            "ai" => "AI",
+            _ => "—",
+        }
+    }
+    /// Có định vị được trong chứng từ (có ảnh để highlight) không.
+    pub fn has_locator(&self) -> bool {
+        self.doc.is_some() && self.page.is_some() && self.bbox.is_some()
+    }
+}

@@ -193,6 +193,9 @@ pub struct ToKhaiApp {
     pub ai_data_dialog: Option<AiDataDialog>,
     /// Sender callback từ thread fetch về UI (invoice_no, Result<Value>)
     pub ai_data_rx: Option<std::sync::mpsc::Receiver<(String, Result<serde_json::Value, String>)>>,
+    // HANDOFF v5: channel cho modal Đối chiếu (model + ảnh trang).
+    pub reconcile_rx: Option<std::sync::mpsc::Receiver<ReconcileMsg>>,
+    pub reconcile_tx: Option<std::sync::mpsc::Sender<ReconcileMsg>>,
 }
 
 /// Patch 37.63.19: state của dialog xem JSON AI data.
@@ -210,11 +213,39 @@ pub enum AiDataState {
     Failed(String),
 }
 
-/// Patch 37.63: state modal Đối chiếu.
-#[derive(Debug, Clone)]
+/// Patch 37.63 / HANDOFF v5: state modal Đối chiếu.
+/// Không derive Clone (giữ TextureHandle + channel) — render dùng take/put-back.
 pub struct ReconcileDialog {
     pub invoice_id: i64,
     pub invoice_no: String,
+    pub model: Option<crate::models::ReconcileModel>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected_key: Option<String>,
+    pub cur_doc: Option<String>,
+    pub cur_page: i32,
+    /// cache texture ảnh trang theo (doc, page).
+    pub page_tex: std::collections::HashMap<(String, i32), egui::TextureHandle>,
+    /// (doc,page) đang fetch dở để tránh gọi trùng.
+    pub pending: std::collections::HashSet<(String, i32)>,
+    /// highlight đang active (bbox + mốc thời gian để animate).
+    pub hi: Option<ReconcileHi>,
+    /// true → frame sau sẽ scroll tới bbox (sau khi texture sẵn sàng).
+    pub scroll_once: bool,
+}
+
+/// Highlight bbox đang hiển thị bên phải.
+pub struct ReconcileHi {
+    pub doc: String,
+    pub page: i32,
+    pub bbox: [i32; 4],         // [x,y,w,h] px @150 DPI
+    pub started: std::time::Instant,
+}
+
+/// Kết quả async gửi về từ thread fetch (model / ảnh trang).
+pub enum ReconcileMsg {
+    Model(std::result::Result<crate::models::ReconcileModel, String>),
+    Page { doc: String, page: i32, bytes: std::result::Result<Vec<u8>, String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -662,6 +693,8 @@ impl ToKhaiApp {
             last_worker_sync_at: None,
             ai_data_dialog: None,
             ai_data_rx: None,
+            reconcile_rx: None,
+            reconcile_tx: None,
             pending_focus_request: false,
             scheduler_setup_dialog: None,
             session_viewport_pinned: false,
@@ -1029,10 +1062,87 @@ impl ToKhaiApp {
 
     /// Patch 37.63: mở modal Đối chiếu.
     pub fn open_reconcile(&mut self, id: i64, invoice_no: &str) {
+        let Some(auth) = self.auth.clone() else { return; };
         self.reconcile_state = Some(ReconcileDialog {
             invoice_id: id,
             invoice_no: invoice_no.to_string(),
+            model: None, loading: true, error: None,
+            selected_key: None, cur_doc: None, cur_page: 0,
+            page_tex: std::collections::HashMap::new(),
+            pending: std::collections::HashSet::new(),
+            hi: None, scroll_once: false,
         });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.reconcile_tx = Some(tx.clone());
+        self.reconcile_rx = Some(rx);
+        let inv = invoice_no.to_string();
+        std::thread::spawn(move || {
+            let r = (|| -> std::result::Result<crate::models::ReconcileModel, String> {
+                let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
+                api.set_token(Some(auth.token.clone()));
+                api.get_reconcile(&inv).map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(ReconcileMsg::Model(r));
+        });
+    }
+
+    /// Yêu cầu tải ảnh 1 trang chứng từ (nếu chưa cache / chưa đang fetch).
+    pub fn request_reconcile_page(&mut self, doc: &str, page: i32) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let Some(tx) = self.reconcile_tx.clone() else { return; };
+        let key = (doc.to_string(), page);
+        let inv;
+        {
+            let Some(dlg) = self.reconcile_state.as_mut() else { return; };
+            if dlg.page_tex.contains_key(&key) || dlg.pending.contains(&key) { return; }
+            dlg.pending.insert(key.clone());
+            inv = dlg.invoice_no.clone();
+        }
+        let doc_s = doc.to_string();
+        std::thread::spawn(move || {
+            let r = (|| -> std::result::Result<Vec<u8>, String> {
+                let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
+                api.set_token(Some(auth.token.clone()));
+                api.get_reconcile_page(&inv, &doc_s, page).map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(ReconcileMsg::Page { doc: doc_s, page, bytes: r });
+        });
+    }
+
+    /// Drain kết quả async modal Đối chiếu — gọi từ update loop (có ctx để nạp texture).
+    pub fn drain_reconcile_result(&mut self, ctx: &egui::Context) {
+        let msgs: Vec<ReconcileMsg> = match self.reconcile_rx.as_ref() {
+            Some(rx) => { let mut v = Vec::new(); while let Ok(m) = rx.try_recv() { v.push(m); } v }
+            None => return,
+        };
+        if msgs.is_empty() { return; }
+        let Some(dlg) = self.reconcile_state.as_mut() else { return; };
+        for m in msgs {
+            match m {
+                ReconcileMsg::Model(r) => {
+                    dlg.loading = false;
+                    match r {
+                        Ok(model) => dlg.model = Some(model),
+                        Err(e) => dlg.error = Some(e),
+                    }
+                }
+                ReconcileMsg::Page { doc, page, bytes } => {
+                    let key = (doc.clone(), page);
+                    dlg.pending.remove(&key);
+                    if let Ok(b) = bytes {
+                        if let Ok(img) = image::load_from_memory(&b) {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                            let ci = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                            let tex = ctx.load_texture(
+                                format!("recon-{}-{}", doc, page), ci, egui::TextureOptions::LINEAR);
+                            dlg.page_tex.insert(key, tex);
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Patch 37.63 → 37.63.35: user click Bắt đầu → mở popup cấu hình delay + start_min.
@@ -5197,6 +5307,7 @@ impl eframe::App for ToKhaiApp {
         self.try_user_auto_upload();
         // Patch 37.63.19: USER ai_data dialog fetch result drain
         self.drain_ai_data_result();
+        self.drain_reconcile_result(ctx);
         // Patch 37.63.30: kéo tool ra foreground sau khi ECUS xong (user cần thấy popup
         // kết quả JOB thay vì bị ECUS5 che).
         if self.pending_focus_request {

@@ -770,39 +770,110 @@ fn render_detail_cell(ui: &mut egui::Ui, row: &InvoiceRow) {
 ///  - Bên trái: file tờ khai .xlsx (upload từ user hoặc load từ ECUS output).
 ///  - Bên phải: chứng từ gốc (SCI invoice / AWB / Notice).
 ///  - Hover field tờ khai → highlight bounding box bên phải chứng từ.
-fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    let Some(ref st) = app.reconcile_state.clone() else { return; };
+// ───────────────────── HANDOFF v5: màu badge nguồn + score ─────────────────────
+fn recon_source_color(source: &str) -> Color32 {
+    match source {
+        "fixed"   => Color32::from_rgb(90, 110, 140),
+        "rule"    => Color32::from_rgb(70, 130, 170),
+        "extract" => Color32::from_rgb(130, 90, 180),
+        "manual"  => Color32::from_rgb(200, 130, 40),
+        "history" => Color32::from_rgb(40, 150, 140),
+        "ai"      => Color32::from_rgb(40, 150, 80),
+        _         => Color32::from_rgb(120, 120, 120),
+    }
+}
+fn recon_score_color(score: i32) -> Color32 {
+    if score >= 90 { Color32::from_rgb(46, 160, 80) }
+    else if score >= 50 { Color32::from_rgb(210, 160, 40) }
+    else { Color32::from_rgb(200, 70, 70) }
+}
 
-    // Patch 37.63.5: Light-theme palette CHỈ cho modal này.
+/// Vẽ 1 dòng field (label + value + badge nguồn + chấm score). Trả response click.
+fn recon_field_row(ui: &mut egui::Ui, f: &crate::models::RField,
+                   selected: bool, text_col: Color32, muted: Color32) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 46.0), egui::Sense::click());
+    let p = ui.painter_at(rect);
+    let bg = if selected { Color32::from_rgb(230, 238, 250) }
+             else if resp.hovered() { Color32::from_rgb(238, 240, 244) }
+             else { Color32::TRANSPARENT };
+    p.rect_filled(rect, 5.0, bg);
+    if selected {
+        p.rect_stroke(rect, 5.0, egui::Stroke::new(1.2, Color32::from_rgb(90, 140, 220)));
+    }
+    let x = rect.left() + 10.0;
+    // label (trên)
+    p.text(egui::pos2(x, rect.top() + 6.0), egui::Align2::LEFT_TOP, &f.label,
+        egui::FontId::proportional(11.0), muted);
+    // value (dưới) — gộp xuống dòng + cắt ngắn tránh tràn
+    let raw = if f.value.trim().is_empty() { "⌨ Cần nhập".to_string() }
+              else { f.value.replace('\n', " / ") };
+    let val = if raw.chars().count() > 46 {
+        format!("{}…", raw.chars().take(45).collect::<String>())
+    } else { raw };
+    let val_col = if f.value.trim().is_empty() { muted } else { text_col };
+    p.text(egui::pos2(x, rect.top() + 23.0), egui::Align2::LEFT_TOP, &val,
+        egui::FontId::proportional(14.0), val_col);
+    // badge nguồn (trên-phải) + "+N" alt
+    let mut badge = f.source_label().to_string();
+    if let Some(alts) = &f.alts { if !alts.is_empty() { badge = format!("{} +{}", badge, alts.len()); } }
+    p.text(egui::pos2(rect.right() - 10.0, rect.top() + 6.0), egui::Align2::RIGHT_TOP, &badge,
+        egui::FontId::proportional(10.5), recon_source_color(&f.source));
+    // chấm score (dưới-phải)
+    if let Some(sc) = f.score {
+        if f.source != "manual" {
+            let cy = rect.top() + 31.0;
+            p.circle_filled(egui::pos2(rect.right() - 14.0, cy), 4.0, recon_score_color(sc));
+            p.text(egui::pos2(rect.right() - 24.0, rect.top() + 24.0), egui::Align2::RIGHT_TOP,
+                format!("{}%", sc), egui::FontId::proportional(10.0), muted);
+        }
+    }
+    resp
+}
+
+fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    if app.reconcile_state.is_none() { return; }
+    let mut st = app.reconcile_state.take().unwrap();
+
     let light_bg = Color32::from_rgb(252, 252, 253);
     let light_panel = Color32::from_rgb(244, 246, 249);
     let light_border = Color32::from_rgb(220, 224, 230);
     let light_text = Color32::from_rgb(30, 34, 42);
     let light_muted = Color32::from_rgb(110, 118, 130);
 
-    // Window frame override — nền trắng + stroke nhẹ, không shadow (full-screen không cần).
     let window_frame = egui::Frame::window(&ctx.style())
         .fill(light_bg)
         .stroke(egui::Stroke::new(1.0_f32, light_border))
-        .inner_margin(egui::Margin::same(14.0_f32))
+        .inner_margin(egui::Margin::same(12.0_f32))
         .shadow(egui::epaint::Shadow::NONE);
 
-    // Window `.open(&mut bool)` sẽ tự thêm nút X ở góc phải title bar.
-    // Khi user bấm X, `open` thành false → ta clear reconcile_state.
     let mut open = true;
     let screen = ctx.screen_rect();
-
-    // Patch 37.63.33: modal size = screen - 40px mỗi bên (để X title bar không bị cắt
-    // tràn right khi fixed_size = screen.size()). Anchor CENTER_CENTER cho cân đối.
     let modal_size = egui::vec2(
-        (screen.width() - 40.0_f32).max(600.0_f32),
-        (screen.height() - 40.0_f32).max(400.0_f32),
+        (screen.width() - 40.0_f32).max(700.0_f32),
+        (screen.height() - 40.0_f32).max(440.0_f32),
     );
+
+    // Intent thu thập trong closure → áp dụng sau khi đóng window.
+    let mut want_page: Option<(String, i32)> = None;
+
+    // Clone model ra ngoài để tránh borrow st (vừa đọc model vừa sửa selection).
+    let model_opt = st.model.clone();
+
+    // Default doc preview = PDF đầu tiên.
+    if st.cur_doc.is_none() {
+        if let Some(m) = &model_opt {
+            if let Some(d) = m.docs.iter().find(|d| d.kind == "pdf") {
+                st.cur_doc = Some(d.id.clone());
+                st.cur_page = 0;
+            }
+        }
+    }
+
     egui::Window::new(
             RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
-                .color(light_text).strong()
-        )
-        .open(&mut open)                       // X ở title bar (built-in)
+                .color(light_text).strong())
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .title_bar(true)
@@ -810,60 +881,193 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         .fixed_size(modal_size)
         .frame(window_frame)
         .show(ctx, |ui| {
-            // Light visuals scope = bên trong modal này.
             *ui.visuals_mut() = egui::Visuals::light();
-            ui.visuals_mut().widgets.noninteractive.bg_fill = light_panel;
-            ui.visuals_mut().widgets.noninteractive.weak_bg_fill = light_panel;
             ui.visuals_mut().override_text_color = Some(light_text);
-            // Patch 37.63.5: Bỏ heading inline, bỏ hàng "Đóng" riêng — X đã ở title bar.
 
-            // Layout 2 cột full-height
+            if st.loading {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(60.0);
+                    ui.spinner();
+                    ui.label(RichText::new("Đang tải dữ liệu đối chiếu…").color(light_muted));
+                });
+                return;
+            }
+            if let Some(err) = &st.error {
+                ui.add_space(40.0);
+                ui.colored_label(Color32::from_rgb(200, 70, 70), format!("❌ Lỗi tải đối chiếu: {}", err));
+                return;
+            }
+            let Some(model) = &model_opt else { return; };
+            if !model.has_ai_data {
+                ui.add_space(40.0);
+                ui.colored_label(light_muted, "Invoice này chưa trích xuất data — chưa có gì để đối chiếu.");
+                return;
+            }
+
             let avail_h = ui.available_height();
             ui.columns(2, |cols| {
-                // ─── LEFT: file tờ khai .xlsx (placeholder) ───
-                cols[0].group(|ui| {
-                    ui.set_min_height(avail_h - 20.0_f32);
-                    ui.vertical(|ui| {
-                        ui.heading(RichText::new("📑 Tờ khai (.xlsx)").color(light_text));
-                        ui.separator();
-                        ui.add_space(8.0_f32);
-                        ui.label(RichText::new(
-                            "⚙ Phần render tờ khai .xlsx + tọa độ field\n\
-                             sẽ được thêm sau khi:\n\n\
-                             ① prompt AI lấy thêm tọa độ\n\
-                             ② trích xuất số vận đơn + cross-check\n\
-                             ③ dựng viewer + hover-highlight."
-                        ).color(light_muted));
-                        ui.add_space(20.0_f32);
-                        ui.label(RichText::new("Bước này chỉ là KHUNG — để hình dung.")
-                            .italics().color(Color32::from_rgb(200, 130, 30)));
+                // ─────────── LEFT: form field + nguồn + score ───────────
+                {
+                    let ui = &mut cols[0];
+                    ui.set_min_height(avail_h);
+                    egui::ScrollArea::vertical().id_source("recon_left")
+                        .auto_shrink([false, false]).show(ui, |ui| {
+                        for sec in &model.sections {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(&sec.title).size(14.0).strong()
+                                .color(Color32::from_rgb(60, 70, 90)));
+                            ui.separator();
+                            for f in &sec.fields {
+                                let selected = st.selected_key.as_deref() == Some(f.key.as_str());
+                                let resp = recon_field_row(ui, f, selected, light_text, light_muted);
+                                if let Some(note) = &f.note {
+                                    resp.clone().on_hover_text(note);
+                                }
+                                if resp.clicked() {
+                                    st.selected_key = Some(f.key.clone());
+                                    if f.has_locator() {
+                                        let doc = f.doc.clone().unwrap();
+                                        let page = f.page.unwrap();
+                                        st.cur_doc = Some(doc.clone());
+                                        st.cur_page = page;
+                                        st.hi = Some(crate::app::ReconcileHi {
+                                            doc: doc.clone(), page, bbox: f.bbox.unwrap(),
+                                            started: std::time::Instant::now(),
+                                        });
+                                        st.scroll_once = true;
+                                        want_page = Some((doc, page));
+                                    } else {
+                                        // Nguồn cố định/quy tắc/manual → không highlight, chỉ hiện note.
+                                        st.hi = None;
+                                    }
+                                }
+                            }
+                        }
+                        ui.add_space(12.0);
                     });
-                });
+                }
 
-                // ─── RIGHT: chứng từ gốc (placeholder) ───
-                cols[1].group(|ui| {
-                    ui.set_min_height(avail_h - 20.0_f32);
-                    ui.vertical(|ui| {
-                        ui.heading(RichText::new("📄 Chứng từ gốc").color(light_text));
-                        ui.separator();
-                        ui.add_space(8.0_f32);
-                        ui.horizontal(|ui| {
-                            let _ = ui.selectable_label(true, "SCI (Invoice)");
-                            let _ = ui.selectable_label(false, "AWB (Vận đơn)");
-                            let _ = ui.selectable_label(false, "Notice (Hàng đến)");
-                        });
-                        ui.add_space(8.0_f32);
-                        ui.label(RichText::new(
-                            "⚙ Preview PDF/ảnh + highlight bounding box\n\
-                             khi hover field bên trái."
-                        ).color(light_muted));
+                // ─────────── RIGHT: preview chứng từ + highlight ───────────
+                {
+                    let ui = &mut cols[1];
+                    ui.set_min_height(avail_h);
+
+                    // Tabs chứng từ
+                    ui.horizontal_wrapped(|ui| {
+                        for d in &model.docs {
+                            let sel = st.cur_doc.as_deref() == Some(d.id.as_str());
+                            if ui.selectable_label(sel, &d.label).clicked() {
+                                st.cur_doc = Some(d.id.clone());
+                                st.cur_page = 0;
+                                st.hi = None;
+                            }
+                        }
                     });
-                });
+                    ui.separator();
+
+                    // Field đang chọn → note nguồn
+                    if let Some(k) = &st.selected_key {
+                        if let Some(f) = model.sections.iter().flat_map(|s| &s.fields).find(|f| &f.key == k) {
+                            if let Some(note) = &f.note {
+                                ui.label(RichText::new(format!("ⓘ {}", note)).small()
+                                    .color(Color32::from_rgb(90, 110, 140)));
+                            }
+                        }
+                    }
+
+                    let cur_doc = st.cur_doc.clone();
+                    let cur_doc_meta = cur_doc.as_ref()
+                        .and_then(|id| model.docs.iter().find(|d| &d.id == id));
+
+                    match cur_doc_meta.map(|d| d.kind.as_str()) {
+                        Some("pdf") => {
+                            let doc_id = cur_doc.clone().unwrap();
+                            let key = (doc_id.clone(), st.cur_page);
+                            let tex = st.page_tex.get(&key).cloned();
+                            // page nav (nếu nhiều trang)
+                            let page_count = cur_doc_meta.map(|d| d.page_count).unwrap_or(1).max(1);
+                            if page_count > 1 {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("◀").clicked() && st.cur_page > 0 { st.cur_page -= 1; }
+                                    ui.label(format!("Trang {}/{}", st.cur_page + 1, page_count));
+                                    if ui.small_button("▶").clicked() && st.cur_page < page_count - 1 { st.cur_page += 1; }
+                                });
+                            }
+                            egui::ScrollArea::vertical().id_source("recon_right")
+                                .auto_shrink([false, false]).show(ui, |ui| {
+                                match tex {
+                                    Some(tex) => {
+                                        let nat = tex.size_vec2();
+                                        let disp_w = (ui.available_width() - 4.0).max(100.0);
+                                        let scale = disp_w / nat.x.max(1.0);
+                                        let disp = egui::vec2(disp_w, nat.y * scale);
+                                        let sized = egui::load::SizedTexture::new(tex.id(), disp);
+                                        let img = ui.add(egui::Image::new(sized));
+                                        // Copy dữ liệu highlight ra (kết thúc mượn st.hi) nếu field
+                                        // đang chọn thuộc đúng doc+page này.
+                                        let hi_data = st.hi.as_ref()
+                                            .filter(|h| h.doc == doc_id && h.page == st.cur_page)
+                                            .map(|h| (h.bbox, h.started));
+                                        if let Some((bbox, started)) = hi_data {
+                                            let [bx, by, bw, bh] = bbox;
+                                            let hr = egui::Rect::from_min_size(
+                                                img.rect.min + egui::vec2(bx as f32 * scale, by as f32 * scale),
+                                                egui::vec2(bw as f32 * scale, bh as f32 * scale));
+                                            let t = started.elapsed().as_secs_f32();
+                                            let pulse = if t < 1.6 {
+                                                (0.35 + 0.35 * (t * 6.0).sin().abs()).clamp(0.0, 0.7)
+                                            } else { 0.25 };
+                                            let fill = Color32::from_rgba_unmultiplied(46, 180, 90,
+                                                (pulse * 255.0) as u8);
+                                            ui.painter_at(img.rect).rect(hr, 2.0, fill,
+                                                egui::Stroke::new(2.0, Color32::from_rgb(30, 150, 70)));
+                                            if st.scroll_once {
+                                                ui.scroll_to_rect(hr, Some(egui::Align::Center));
+                                                st.scroll_once = false;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        ui.add_space(40.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.spinner();
+                                            ui.label(RichText::new("Đang tải ảnh chứng từ…").color(light_muted));
+                                        });
+                                        want_page = Some(key.clone());
+                                    }
+                                }
+                            });
+                        }
+                        Some("text") => {
+                            ui.add_space(20.0);
+                            ui.colored_label(light_muted,
+                                "Chứng từ dạng văn bản (Thông báo hàng đến) — không có ảnh để highlight.");
+                        }
+                        _ => {
+                            ui.add_space(20.0);
+                            ui.colored_label(light_muted, "Chọn một chứng từ để xem, hoặc click field bên trái.");
+                        }
+                    }
+                }
             });
         });
 
-    // User bấm X trên title bar → open thành false → đóng modal.
-    if !open {
+    // Request ảnh trang hiện tại nếu thiếu (ngoài closure để mượn app).
+    if open {
+        if want_page.is_none() {
+            if let Some(doc) = st.cur_doc.clone() {
+                let key = (doc.clone(), st.cur_page);
+                let is_pdf = model_opt.as_ref()
+                    .map(|m| m.docs.iter().any(|d| d.id == doc && d.kind == "pdf"))
+                    .unwrap_or(false);
+                if is_pdf && !st.page_tex.contains_key(&key) { want_page = Some(key); }
+            }
+        }
+        let animating = st.hi.as_ref().map_or(false, |h| h.started.elapsed().as_secs_f32() < 1.6);
+        app.reconcile_state = Some(st);
+        if let Some((d, p)) = want_page { app.request_reconcile_page(&d, p); }
+        if animating { ctx.request_repaint(); }
+    } else {
         app.reconcile_state = None;
     }
 }

@@ -693,6 +693,30 @@ impl ApiClient {
         Ok(api.data.unwrap_or(serde_json::Value::Null))
     }
 
+    /// HANDOFF v5: lấy model ĐỐI CHIẾU (field + nguồn + score + bbox) cho 1 invoice.
+    pub fn get_reconcile(&self, invoice_no: &str) -> Result<crate::models::ReconcileModel> {
+        let url = format!("{}/api/user/reconcile/{}", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        let api: GenericApiResponse<crate::models::ReconcileModel> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        api.data.ok_or_else(|| anyhow!("Reconcile model rỗng"))
+    }
+
+    /// HANDOFF v5: tải ảnh PNG 1 trang chứng từ (DPI chuẩn) để preview + overlay bbox.
+    pub fn get_reconcile_page(&self, invoice_no: &str, doc: &str, page: i32) -> Result<Vec<u8>> {
+        let url = format!("{}/api/user/reconcile/{}/page/{}/{}",
+            self.base_url, urlencoding(invoice_no), doc, page);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(resp.bytes().map_err(|e| anyhow!("Bytes: {}", e))?.to_vec())
+    }
+
     /// Patch 37.63.18: WORKER gọi backend KÍCH HOẠT AI batch cho các invoice đã upload.
     /// Backend sẽ tạo batch gộp theo flow + submitAsync. WORKER không cần upload file
     /// (file đã trên backend storage từ lúc USER upload).
