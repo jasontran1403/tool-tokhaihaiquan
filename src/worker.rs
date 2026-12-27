@@ -483,6 +483,62 @@ fn run_loop(
         }).ok();
     }
 
+    // ───── HANDOFF v5: THREAD NỀN quét scheduler (chạy NGẦM) ─────
+    // Quét local DB + gọi API submit AI cho hồ sơ chưa xử lý. CHỈ gọi API (không đụng
+    // chuột/bàn phím) → vẫn chạy được khi main thread đang chiếm chuột/bàn phím để tạo
+    // tờ khai (ECUS). Timing qua SCHEDULER_STATE (set bởi SchedulerStart/Stop/new_upload).
+    {
+        let msg_tx = msg_tx.clone();
+        let token = token_handle.clone();
+        thread::Builder::new().name("scheduler-scan".into()).spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let due = {
+                    let st = SCHEDULER_STATE.lock();
+                    st.active && st.next_scan_at_unix > 0
+                        && chrono::Utc::now().timestamp() >= st.next_scan_at_unix
+                };
+                if !due { continue; }
+                // Đặt mốc kế tiếp NGAY để tránh quét trùng lần sau.
+                let next = {
+                    let mut st = SCHEDULER_STATE.lock();
+                    let n = app_next_tick_unix(st.delay_min, st.start_min);
+                    st.next_scan_at_unix = n;
+                    n
+                };
+                let db = match Db::open() { Ok(d) => d, Err(_) => continue };
+                let rows = db.list_all_rows().unwrap_or_default();
+                let uploaded_nos: Vec<String> = rows.iter()
+                    .filter(|r| r.status == InvoiceStatus::Uploaded)
+                    .map(|r| r.invoice_no.clone()).collect();
+                let xk = rows.iter().filter(|r| r.flow == FlowType::Export
+                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)).count();
+                let nk = rows.iter().filter(|r| r.flow == FlowType::Import
+                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)).count();
+                let _ = msg_tx.send(WorkerMsg::SchedulerScanned { xk, nk, warning_skipped: 0 });
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                    message: format!("🔎 Quét ngầm: {} hồ sơ chưa trích xuất → gửi AI", uploaded_nos.len()) });
+                if !uploaded_nos.is_empty() {
+                    if let Ok(api) = ApiClient::new() {
+                        api.set_token(token.read().unwrap().clone());
+                        match api.worker_submit_invoices(&uploaded_nos) {
+                            Ok((trig, skip, _)) => {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                                    message: format!("✓ Quét ngầm: backend nhận {} (bỏ qua {})", trig, skip) });
+                            }
+                            Err(e) => {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                    message: format!("⚠ Quét ngầm submit fail: {}", e) });
+                            }
+                        }
+                    }
+                }
+                let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(
+                    WorkerScheduler::Sleeping { next_scan_at_unix: next }));
+            }
+        }).ok();
+    }
+
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCmd::AddFolders(flow, folders, overwrite) => {
@@ -658,53 +714,9 @@ fn run_loop(
                     message: "⏹ Scheduler WORKER STOP".into() });
             }
             WorkerCmd::SchedulerTick => {
-                let (active, job_running, next_at) = {
-                    let st = SCHEDULER_STATE.lock();
-                    (st.active, st.job_running, st.next_scan_at_unix)
-                };
-                if !active || job_running { continue; }
-                let now = chrono::Utc::now().timestamp();
-                if now < next_at { continue; } // chưa tới mốc
-                // Đã tới mốc → start JOB
-                {
-                    let mut st = SCHEDULER_STATE.lock();
-                    st.job_running = true;
-                }
-                let _ = msg_tx.send(WorkerMsg::SchedulerStateChanged(WorkerScheduler::Running));
-                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                    message: "🔎 Scheduler scan START — tìm invoice chưa xử lý...".into() });
-
-                // HANDOFF v5 (M4 — R-M4-2): scheduler CHỈ scan + gửi AI.
-                //   - Invoice status=Uploaded → WorkerTriggerSubmit (backend submit AI).
-                //   - BỎ auto tạo tờ khai: invoice status=Ready KHÔNG còn tự chạy ECUS nữa;
-                //     USER chủ động bấm "Tạo tờ khai" (WS create_tokhai_request → ECUS).
-                let rows = db.list_all_rows().unwrap_or_default();
-                let uploaded_nos: Vec<String> = rows.iter()
-                    .filter(|r| r.status == InvoiceStatus::Uploaded)
-                    .map(|r| r.invoice_no.clone()).collect();
-                let n_ready = rows.iter().filter(|r| r.status == InvoiceStatus::Ready).count();
-                let xk = rows.iter().filter(|r|
-                    r.flow == FlowType::Export
-                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
-                ).count();
-                let nk = rows.iter().filter(|r|
-                    r.flow == FlowType::Import
-                    && matches!(r.status, InvoiceStatus::Uploaded | InvoiceStatus::Ready)
-                ).count();
-                let _ = msg_tx.send(WorkerMsg::SchedulerScanned {
-                    xk, nk, warning_skipped: 0,
-                });
-
-                let n_upl = uploaded_nos.len();
-                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
-                    message: format!("⚙ Scheduler quét: {} upload cần submit AI, {} ready (chờ USER bấm Tạo tờ khai)",
-                        n_upl, n_ready) });
-
-                if n_upl > 0 {
-                    let _ = cmd_tx_self.send(WorkerCmd::WorkerTriggerSubmit(uploaded_nos));
-                }
-
-                finish_scheduler_job(&msg_tx);
+                // HANDOFF v5: việc QUÉT + submit AI giờ chạy trên THREAD NỀN "scheduler-scan"
+                // (chỉ gọi API, không đụng chuột/bàn phím) → vẫn quét được KHI main thread
+                // đang chạy ECUS tạo tờ khai. SchedulerTick trên main loop không làm gì nữa.
             }
 
             // ─── Patch 37.63.18 ───
@@ -865,6 +877,7 @@ fn try_inject_ecus(id: i64, flow: FlowType) -> bool {
 }
 
 /// Gọi khi JOB (scan + AI + ECUS) đã xong — quay lại Sleeping tới mốc 30 phút kế tiếp.
+#[allow(dead_code)]
 fn finish_scheduler_job(msg_tx: &Sender<WorkerMsg>) {
     let active = {
         let mut st = SCHEDULER_STATE.lock();
@@ -1169,6 +1182,14 @@ fn handle_add_folders(
         match db.folder_exists(&f.folder_path) {
             Ok(Some(_)) => {
                 if overwrite_duplicates {
+                    // HANDOFF v5: KHÔNG ghi đè hồ sơ đang tạo tờ khai (ECUS đang chạy).
+                    if let Ok(Some(st)) = db.status_by_folder_path(&f.folder_path) {
+                        if st == "ecus_processing" {
+                            tracing::warn!("Bỏ qua ghi đè (đang tạo tờ khai): {}", f.folder_path);
+                            n_dup += 1;
+                            continue;
+                        }
+                    }
                     if let Err(e) = db.delete_by_folder_path(&f.folder_path) {
                         tracing::warn!("delete_by_folder_path fail: {}", e);
                         n_dup += 1;

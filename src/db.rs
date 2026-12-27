@@ -81,6 +81,14 @@ impl Db {
         if let Some(r) = rows.next()? { Ok(Some(r.get(0)?)) } else { Ok(None) }
     }
 
+    /// HANDOFF v5: status (string) của invoice theo folder_path — dùng để quyết định
+    /// có cho GHI ĐÈ khi user load lại folder không (chặn khi đang "ecus_processing").
+    pub fn status_by_folder_path(&self, folder_path: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT status FROM invoices WHERE folder_path = ?1")?;
+        let mut rows = stmt.query(params![folder_path])?;
+        if let Some(r) = rows.next()? { Ok(Some(r.get(0)?)) } else { Ok(None) }
+    }
+
     /// Patch 37.63.13: Upsert theo invoice_no (từ backend sync). Backend không có
     /// folder_path local → ta set folder_path = "backend://<invoice_no>" để WORKER
     /// biết row này đến từ sync (chưa download file). ECUS processing sẽ cần download

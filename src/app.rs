@@ -2453,21 +2453,36 @@ impl ToKhaiApp {
     fn confirm_add_folders(&mut self, flow: FlowType, folders: Vec<ScannedFolder>) {
         if folders.is_empty() { return; }
 
-        // Tách folder trùng (đã có trong DB) vs folder mới
+        // Tách: folder mới / folder trùng cho ghi đè / folder trùng ĐANG tạo tờ khai (chặn).
+        // HANDOFF v5: invoice đang "ecus_processing" KHÔNG cho ghi đè (WORKER đang chiếm
+        // chuột/bàn phím chạy ECUS) → bỏ qua + báo, tránh phá ngang.
         let mut duplicates = Vec::new();
         let mut fresh = Vec::new();
+        let mut blocked = 0usize;
         for f in folders {
             match self.db.folder_exists(&f.folder_path) {
-                Ok(Some(_)) => duplicates.push(f),
+                Ok(Some(_)) => {
+                    let st = self.db.status_by_folder_path(&f.folder_path)
+                        .ok().flatten().unwrap_or_default();
+                    if st == "ecus_processing" { blocked += 1; }
+                    else { duplicates.push(f); }
+                }
                 _ => fresh.push(f),
             }
         }
 
+        if blocked > 0 {
+            self.flash(
+                format!("⛔ {} hồ sơ đang tạo tờ khai — không ghi đè, thử lại sau khi xong", blocked),
+                Color32::from_rgb(220, 120, 60),
+            );
+        }
+
         if duplicates.is_empty() {
-            // Không trùng → add thẳng
-            self.send_add_folders(flow, fresh, false);
+            // Không còn trùng (hoặc chỉ toàn đang-tạo-tờ-khai) → add thẳng phần mới.
+            if !fresh.is_empty() { self.send_add_folders(flow, fresh, false); }
         } else {
-            // Có trùng → show popup confirm
+            // Có trùng cho ghi đè → show popup confirm.
             self.pending_overwrite = Some(PendingOverwrite { flow, duplicates, fresh });
         }
     }

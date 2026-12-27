@@ -381,34 +381,11 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // HANDOFF v5: 2 nút "Tạo tờ khai" (ECUS) + "Trích xuất data" (chỉ AI)
-                    // LUÔN hiển thị nhưng DISABLED khi đang làm việc (scheduler Running/Sleeping).
+                    // HANDOFF v5: WORKER KHÔNG còn nút "Tạo tờ khai". Việc tạo tờ khai (ECUS)
+                    // do USER chủ động: USER chọn invoice đã xử lý xong data → bấm "Tạo tờ khai"
+                    // → backend WS create_tokhai_request → WORKER sắp xếp theo loại + vào queue
+                    // chạy ECUS tự động. WORKER chỉ còn: Trích xuất data (gửi AI) + Start/Dừng.
                     let working = !matches!(state, WorkerScheduler::Idle);
-
-                    // ── ▶ Tạo tờ khai (ECUS) ──
-                    let n_ready: usize = app.filtered_rows().iter()
-                        .filter(|r| matches!(r.status, InvoiceStatus::Ready | InvoiceStatus::Error)
-                            && app.selected_worker_force.contains(&r.id))
-                        .count();
-                    ui.add_enabled_ui(!working && n_ready > 0, |ui| {
-                        let btn = egui::Button::new(RichText::new(
-                                format!("▶ Tạo tờ khai ({})", n_ready)
-                            ).size(15.0).color(Color32::WHITE).strong())
-                            .fill(if !working && n_ready > 0 { Color32::from_rgb(40, 140, 220) }
-                                  else { Color32::from_rgb(90, 90, 100) })
-                            .rounding(6.0);
-                        let r = ui.add(btn);
-                        if working {
-                            r.on_disabled_hover_text("Đang làm việc — bấm ⏸ Dừng trước khi thao tác");
-                        } else if n_ready == 0 {
-                            r.on_disabled_hover_text("Chọn invoice ở trạng thái 'Chờ tạo tờ khai' trước");
-                        } else if r.on_hover_text(
-                            "Chạy ECUS automation local để tạo tờ khai (cần ECUS5 đang mở trên máy)"
-                        ).clicked() {
-                            app.action_worker_start_ecus();
-                        }
-                    });
-                    ui.add_space(4.0);
 
                     // ── ⚡ Trích xuất data (chỉ gửi AI, KHÔNG tạo tờ khai) ──
                     let n_sel = app.selected_worker_force.len();
