@@ -11,6 +11,11 @@ use egui::{Color32, RichText};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
+/// HANDOFF v5 (tối ưu upload): tiến độ insert/update master data (done, total) do backend
+/// bắn qua WS ("master_upload_progress") → worker ws-handler cập nhật → modal hiển thị.
+pub static MASTER_UPLOAD_PROGRESS: parking_lot::Mutex<Option<(u64, u64)>> =
+    parking_lot::Mutex::new(None);
+
 pub struct MasterModalState {
     pub open: bool,
     pub picked: Option<PathBuf>,
@@ -35,6 +40,7 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         app.master_modal.busy = false;
         app.master_modal.result = Some(r);
         app.master_modal.rx = None;
+        *MASTER_UPLOAD_PROGRESS.lock() = None; // xong → clear tiến độ
     }
 
     // Snapshot cho closure (tránh mượn app 2 lần).
@@ -84,7 +90,18 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
             if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Đang nạp master data lên server...").weak());
+                    // Tiến độ insert/update (nếu backend đã bắn WS progress).
+                    match *MASTER_UPLOAD_PROGRESS.lock() {
+                        Some((done, total)) if total > 0 => {
+                            ui.add(egui::ProgressBar::new(done as f32 / total as f32)
+                                .desired_width(180.0_f32)
+                                .text(format!("{}/{}", done, total)));
+                            ui.label(RichText::new("Đang nạp master data...").weak());
+                        }
+                        _ => {
+                            ui.label(RichText::new("Đang đọc file + nạp master data lên server...").weak());
+                        }
+                    }
                 });
             } else {
                 ui.label(RichText::new("Loại dữ liệu:").size(12.5).strong());
@@ -165,7 +182,10 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
         }
     }
     if let Some(t) = upload_type {
-        if has_pick { app.start_master_upload(t); }
+        if has_pick {
+            *MASTER_UPLOAD_PROGRESS.lock() = None; // reset tiến độ trước khi nạp mới
+            app.start_master_upload(t);
+        }
     }
     if close {
         app.master_modal = MasterModalState::default();

@@ -49,8 +49,9 @@ fn apply_uniform_style(ui: &mut egui::Ui) {
 
 /// Render toàn bộ main window cho role USER.
 pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
-    // Drag-drop folder
-    app.handle_dropped_files(ctx);
+    // HANDOFF v5 (fix 2 toast): KHÔNG gọi handle_dropped_files ở đây nữa — đã được gọi
+    // 1 lần trong ToKhaiApp::update() (app.rs) cho mọi role. Gọi lại ở đây khiến 1 lần
+    // thả file bị xử lý 2 lần → 2 toast.
 
     // Patch 37.63.11: BỎ header "🛃 Tool nhập..." + "Thêm folder" + summary.
     // Chỉ 1 top panel compact gộp mọi thứ: Xóa + Filter + Search + Bell + Theme + User + Logout

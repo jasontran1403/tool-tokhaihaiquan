@@ -334,6 +334,17 @@ fn run_loop(
                     continue;
                 }
 
+                // ───── HANDOFF v5 (tối ưu upload): tiến độ nạp master data ─────
+                if ev.event == "master_upload_progress" {
+                    let me = *user_id_handle_ws.read().unwrap();
+                    if me.is_none() || me == ev.owner_id {
+                        let done = ev.succeeded.unwrap_or(0).max(0) as u64;
+                        let total = ev.total.unwrap_or(0).max(0) as u64;
+                        *crate::master_modal::MASTER_UPLOAD_PROGRESS.lock() = Some((done, total));
+                    }
+                    continue;
+                }
+
                 // ───── HANDOFF v5 (M4): USER bấm "Tạo tờ khai" → WORKER chạy ECUS ─────
                 if ev.event == "create_tokhai_request" {
                     if is_worker_ws.load(Ordering::SeqCst) {

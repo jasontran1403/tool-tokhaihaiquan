@@ -381,96 +381,81 @@ fn render_scheduler_card(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match state {
-                        WorkerScheduler::Idle => {
-                            // Patch 37.63.33: bỏ nút "Xóa local" (duplicate với Reset mới).
-                            let n_sel = app.selected_worker_force.len();
-                            let has_sel = n_sel > 0;
+                    // HANDOFF v5: 2 nút "Tạo tờ khai" (ECUS) + "Trích xuất data" (chỉ AI)
+                    // LUÔN hiển thị nhưng DISABLED khi đang làm việc (scheduler Running/Sleeping).
+                    let working = !matches!(state, WorkerScheduler::Idle);
 
-                            // Patch 37.63.20 → 37.63.26: nút "▶ Tạo tờ khai" cho invoice READY
-                            // (AI đã trích xuất xong) + ERROR (retry sau fail). Số đếm =
-                            // invoice đủ điều kiện trong selection.
-                            let n_ready: usize = app.filtered_rows().iter()
-                                .filter(|r| matches!(r.status,
-                                    InvoiceStatus::Ready | InvoiceStatus::Error)
-                                    && app.selected_worker_force.contains(&r.id))
-                                .count();
-                            ui.add_enabled_ui(n_ready > 0, |ui| {
-                                let btn = egui::Button::new(RichText::new(
-                                        format!("▶ Tạo tờ khai ({})", n_ready)
-                                    ).size(15.0).color(Color32::WHITE).strong())
-                                    .fill(if n_ready > 0 {
-                                        Color32::from_rgb(40, 140, 220)
-                                    } else {
-                                        Color32::from_rgb(90, 90, 100)
-                                    })
-                                    .rounding(6.0);
-                                let r = ui.add(btn);
-                                if n_ready == 0 {
-                                    r.clone().on_disabled_hover_text(
-                                        "Chọn invoice ở trạng thái 'Chờ tạo tờ khai' trước");
-                                } else if r.on_hover_text(
-                                    "Chạy ECUS automation local để tạo tờ khai\n\
-                                     (cần ECUS5 đang mở trên máy)"
-                                ).clicked()
-                                {
-                                    app.action_worker_start_ecus();
-                                }
-                            });
-                            ui.add_space(4.0);
+                    // ── ▶ Tạo tờ khai (ECUS) ──
+                    let n_ready: usize = app.filtered_rows().iter()
+                        .filter(|r| matches!(r.status, InvoiceStatus::Ready | InvoiceStatus::Error)
+                            && app.selected_worker_force.contains(&r.id))
+                        .count();
+                    ui.add_enabled_ui(!working && n_ready > 0, |ui| {
+                        let btn = egui::Button::new(RichText::new(
+                                format!("▶ Tạo tờ khai ({})", n_ready)
+                            ).size(15.0).color(Color32::WHITE).strong())
+                            .fill(if !working && n_ready > 0 { Color32::from_rgb(40, 140, 220) }
+                                  else { Color32::from_rgb(90, 90, 100) })
+                            .rounding(6.0);
+                        let r = ui.add(btn);
+                        if working {
+                            r.on_disabled_hover_text("Đang làm việc — bấm ⏸ Dừng trước khi thao tác");
+                        } else if n_ready == 0 {
+                            r.on_disabled_hover_text("Chọn invoice ở trạng thái 'Chờ tạo tờ khai' trước");
+                        } else if r.on_hover_text(
+                            "Chạy ECUS automation local để tạo tờ khai (cần ECUS5 đang mở trên máy)"
+                        ).clicked() {
+                            app.action_worker_start_ecus();
+                        }
+                    });
+                    ui.add_space(4.0);
 
-                            ui.add_enabled_ui(has_sel, |ui| {
-                                let btn = egui::Button::new(RichText::new(
-                                        format!("⚡ Force xử lý ({})", n_sel)
-                                    ).size(15.0).color(Color32::WHITE).strong())
-                                    .fill(if has_sel {
-                                        Color32::from_rgb(220, 140, 60)
-                                    } else {
-                                        Color32::from_rgb(90, 90, 100)
-                                    })
-                                    .rounding(6.0);
-                                let r = ui.add(btn);
-                                if !has_sel {
-                                    r.clone().on_disabled_hover_text(
-                                        "Tick chọn invoice ở bảng bên dưới trước");
-                                } else if r.on_hover_text(
-                                    "Xử lý ngay invoice đã chọn, bỏ qua lịch 30'/lần"
-                                ).clicked()
-                                {
-                                    app.action_worker_force_process();
-                                }
-                            });
-                            ui.add_space(4.0);
-                            // Patch 37.63.35: toggle Start/Stop. Khi Idle → "Bắt đầu" (xanh).
-                            if ui.add(egui::Button::new(
-                                    RichText::new("▶ Bắt đầu").size(15.0)
-                                        .color(Color32::WHITE).strong())
-                                    .fill(Color32::from_rgb(34, 139, 94))
-                                    .min_size(egui::vec2(120.0_f32, 32.0_f32))
-                                    .rounding(6.0_f32))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Bật chế độ quét tự động — cấu hình delay")
-                                .clicked()
-                            {
-                                app.selected_worker_force.clear();
-                                app.action_scheduler_start();
-                            }
+                    // ── ⚡ Trích xuất data (chỉ gửi AI, KHÔNG tạo tờ khai) ──
+                    let n_sel = app.selected_worker_force.len();
+                    ui.add_enabled_ui(!working && n_sel > 0, |ui| {
+                        let btn = egui::Button::new(RichText::new(
+                                format!("⚡ Trích xuất data ({})", n_sel)
+                            ).size(15.0).color(Color32::WHITE).strong())
+                            .fill(if !working && n_sel > 0 { Color32::from_rgb(220, 140, 60) }
+                                  else { Color32::from_rgb(90, 90, 100) })
+                            .rounding(6.0);
+                        let r = ui.add(btn);
+                        if working {
+                            r.on_disabled_hover_text("Đang làm việc — bấm ⏸ Dừng trước khi thao tác");
+                        } else if n_sel == 0 {
+                            r.on_disabled_hover_text("Tick chọn invoice ở bảng bên dưới trước");
+                        } else if r.on_hover_text(
+                            "Gửi invoice đã chọn lên AI để trích xuất data (không tạo tờ khai)"
+                        ).clicked() {
+                            app.action_worker_force_process();
                         }
-                        WorkerScheduler::Running | WorkerScheduler::Sleeping { .. } => {
-                            // Patch 37.63.35: khi đang chạy → nút ĐỎ "Dừng".
-                            if ui.add(egui::Button::new(
-                                    RichText::new("⏸ Dừng").size(15.0)
-                                        .color(Color32::WHITE).strong())
-                                    .fill(Color32::from_rgb(220, 90, 90))
-                                    .min_size(egui::vec2(120.0_f32, 32.0_f32))
-                                    .rounding(6.0_f32))
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Dừng scheduler. Job đang chạy sẽ chạy nốt rồi dừng.")
-                                .clicked()
-                            {
-                                app.action_scheduler_stop();
-                            }
+                    });
+                    ui.add_space(4.0);
+
+                    // ── Start / Dừng scheduler ──
+                    if working {
+                        if ui.add(egui::Button::new(
+                                RichText::new("⏸ Dừng").size(15.0).color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(220, 90, 90))
+                                .min_size(egui::vec2(120.0_f32, 32.0_f32))
+                                .rounding(6.0_f32))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Dừng scheduler. Job đang chạy sẽ chạy nốt rồi dừng.")
+                            .clicked()
+                        {
+                            app.action_scheduler_stop();
                         }
+                    } else if ui.add(egui::Button::new(
+                                RichText::new("▶ Bắt đầu").size(15.0).color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(34, 139, 94))
+                                .min_size(egui::vec2(120.0_f32, 32.0_f32))
+                                .rounding(6.0_f32))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Bật chế độ quét tự động — cấu hình delay")
+                            .clicked()
+                    {
+                        app.selected_worker_force.clear();
+                        app.action_scheduler_start();
                     }
                 });
             });
