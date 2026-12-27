@@ -359,23 +359,28 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         // Chỉ tính invoice ĐÃ xử lý xong data (Ready). Cho phép thêm KỂ CẢ khi worker đang
         // chạy (worker nhận thêm → đưa vào queue, sort theo loại đang chạy).
         let frows = app.filtered_rows_cloned();
-        let n_ready_sel = frows.iter()
-            .filter(|r| app.selected_user_delete.contains(&r.id)
-                     && r.status == InvoiceStatus::Ready)
-            .count();
+        let sel_rows: Vec<&InvoiceRow> = frows.iter()
+            .filter(|r| app.selected_user_delete.contains(&r.id)).collect();
+        let n_sel = sel_rows.len();
+        let n_ready_sel = sel_rows.iter().filter(|r| r.status == InvoiceStatus::Ready).count();
+        // HANDOFF v5: nếu CHỌN TRÚNG invoice CHƯA xử lý xong (không phải Ready) → disable.
+        // Chỉ bật khi có chọn VÀ TẤT CẢ đều Ready.
+        let all_ready = n_sel > 0 && n_ready_sel == n_sel;
         let job_active = app.user_job_active
             || frows.iter().any(|r| r.status == InvoiceStatus::EcusProcessing);
-        ui.add_enabled_ui(n_ready_sel > 0, |ui| {
+        ui.add_enabled_ui(all_ready, |ui| {
             let r = ui.add(egui::Button::new(
-                    RichText::new(format!("✅ Tạo tờ khai ({})", n_ready_sel))
+                    RichText::new(format!("✅ Tạo tờ khai ({})", n_sel))
                         .size(13.0).color(Color32::WHITE).strong())
-                .fill(if n_ready_sel > 0 { Color32::from_rgb(60, 170, 90) }
+                .fill(if all_ready { Color32::from_rgb(60, 170, 90) }
                       else { Color32::from_rgb(100, 100, 110) })
                 .rounding(4.0)
                 .min_size(egui::vec2(140.0_f32, BTN_HEIGHT)));
-            if n_ready_sel == 0 {
+            if n_sel == 0 {
+                r.on_disabled_hover_text("Tick chọn invoice đã xử lý xong data (Chờ tạo tờ khai)");
+            } else if !all_ready {
                 r.on_disabled_hover_text(
-                    "Chỉ chọn được invoice ĐÃ xử lý xong data (trạng thái 'Chờ tạo tờ khai')");
+                    "Có invoice CHƯA xử lý xong data trong lựa chọn — bỏ chọn chúng rồi thử lại");
             } else if r.on_hover_text(
                 "Gửi invoice đã xử lý xong cho worker (có thể thêm khi đang chạy)").clicked() {
                 app.action_user_create_tokhai();

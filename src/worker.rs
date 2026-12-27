@@ -1445,7 +1445,7 @@ fn handle_ecus_stage(
         let xlsx_path_opt = inv.xlsx_path.clone().map(std::path::PathBuf::from);
         if inv.flow == FlowType::Export && xlsx_path_opt.is_none() {
             let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
-                Some("Thiếu xlsx HANG XUAT"));
+                Some("Chưa tải được file HANG XUAT.xlsx từ server (server build khi Trích xuất data) — bấm Tạo tờ khai lại"));
             let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
             continue;
         }
@@ -1456,9 +1456,9 @@ fn handle_ecus_stage(
         // (bug BUG C user báo). Giờ fail-fast với thông báo rõ để user biết cần upload.
         if inv.flow == FlowType::Import && xlsx_path_opt.is_none() {
             let _ = db.set_status(inv.id, InvoiceStatus::Error, None, None,
-                Some("Thiếu xlsx 'HANG NHAP_<Mã loại hình>_...' — upload file Danh sách hàng NK rồi thử lại"));
+                Some("Chưa tải được file HANG NHAP.xlsx từ server (server build khi Trích xuất data) — bấm Tạo tờ khai lại"));
             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
-                message: format!("❌ {} (NK): thiếu file 'HANG NHAP_*.xlsx' → bỏ qua, tab 'Danh sách hàng' sẽ trống. Vui lòng upload file xlsx NK rồi retry", inv.invoice_no) });
+                message: format!("❌ {} (NK): chưa có HANG NHAP.xlsx tải về từ server. File được build khi 'Trích xuất data'; bấm 'Tạo tờ khai' để tải + chạy lại", inv.invoice_no) });
             let _ = msg_tx.send(WorkerMsg::InvoiceChanged(inv.id));
             continue;
         }

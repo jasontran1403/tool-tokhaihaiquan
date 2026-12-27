@@ -1617,20 +1617,28 @@ impl ToKhaiApp {
         // khác local ID sau upsert_from_backend). Gửi lên backend endpoint trigger
         // submit — backend sẽ tạo batch + chạy AI. WORKER KHÔNG chạy pipeline local
         // (vì không có file — file ở backend storage từ lúc USER upload).
-        let invoice_nos: Vec<String> = self.filtered_rows()
+        let targets: Vec<(i64, String)> = self.filtered_rows()
             .iter()
-            .filter(|r| self.selected_worker_force.contains(&r.id))
-            .filter(|r| r.status == InvoiceStatus::Uploaded)  // chỉ submit cái chưa xử lý
-            .map(|r| r.invoice_no.clone())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter().collect();
-        if invoice_nos.is_empty() {
+            .filter(|r| self.selected_worker_force.contains(&r.id)
+                && r.status == InvoiceStatus::Uploaded)  // chỉ submit cái chưa xử lý
+            .map(|r| (r.id, r.invoice_no.clone()))
+            .collect();
+        if targets.is_empty() {
             self.flash("Chọn ít nhất 1 invoice ở trạng thái 'Chờ xử lý'",
                        Color32::from_rgb(220, 160, 70));
             return;
         }
+        let invoice_nos: Vec<String> = targets.iter().map(|(_, no)| no.clone())
+            .collect::<std::collections::HashSet<_>>().into_iter().collect();
+        // HANDOFF v5: cập nhật trạng thái LOCAL ngay → "Đang xử lý data" (optimistic UI),
+        // backend sẽ đồng bộ lại khi AI xong (BatchDoneSyncHint).
+        for (id, _) in &targets {
+            let _ = self.db.set_status(*id, InvoiceStatus::AiProcessing,
+                Some("ai_submit"), Some(20.0), None);
+        }
+        self.reload_rows();
         self.push_log(LogLevel::Info, format!(
-            "⚡ WORKER Force: yêu cầu backend xử lý {} invoice",
+            "⚡ WORKER Trích xuất data: yêu cầu backend xử lý {} invoice",
             invoice_nos.len()
         ));
         let _ = self.worker.cmd_tx.send(WorkerCmd::WorkerTriggerSubmit(invoice_nos));
@@ -2253,34 +2261,15 @@ impl ToKhaiApp {
                     tracing::debug!("BatchDoneSyncHint batch={} owner={}", batch_id, owner_id);
                     match self.ui_role {
                         UiRole::Worker => {
+                            // HANDOFF v5: AI xong = "Trích xuất data" xong (status→ready +
+                            // server đã build HANG NHAP/XUAT.xlsx). CHỈ đồng bộ state,
+                            // KHÔNG tự chạy ECUS. Tạo tờ khai là phase riêng (nút "Tạo tờ khai"
+                            // → DownloadAndRunEcus: tải xlsx đã build + chạy ECUS).
                             self.push_log(LogLevel::Info, format!(
-                                "✅ Batch #{} xong — đồng bộ state + check wave ECUS", batch_id
+                                "✅ Batch #{} xong — đã trích xuất data + build xlsx trên server (bấm 'Tạo tờ khai' để chạy ECUS)",
+                                batch_id
                             ));
                             self.sync_worker_state_once();
-
-                            // Patch 37.63.44: WAVE LOGIC — không chờ all batch, batch nào
-                            // ready trước thì chạy ECUS luôn (tận dụng thời gian AI còn chạy).
-                            // Nếu không có session → tạo session mới cho auto scheduler.
-                            if self.current_session.is_none() {
-                                let ready_ids: Vec<i64> = self.rows_all.iter()
-                                    .filter(|r| r.status == InvoiceStatus::Ready)
-                                    .map(|r| r.id).collect();
-                                if !ready_ids.is_empty() {
-                                    // Scheduler mode: tạo session ôm tất cả invoice LIVE của
-                                    // tool (uploaded + queued + ready + processing) để wave
-                                    // tiếp theo cũng được tính.
-                                    let live_ids: Vec<i64> = self.rows_all.iter()
-                                        .filter(|r| matches!(r.status,
-                                            InvoiceStatus::Uploaded | InvoiceStatus::Queued
-                                            | InvoiceStatus::AiProcessing | InvoiceStatus::Ready
-                                            | InvoiceStatus::EcusProcessing))
-                                        .map(|r| r.id).collect();
-                                    self.current_session = Some(
-                                        JobSession::new(live_ids, false));
-                                    self.pending_batch_accum = None; // Phase #16: reset JOB-merge counter
-                                }
-                            }
-                            self.trigger_next_ecus_wave();
                         }
                         UiRole::User if is_me => {
                             self.sync_user_state_once();
