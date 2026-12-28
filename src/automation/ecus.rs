@@ -456,24 +456,14 @@ impl EcusDriver {
             self.set_field(form, "Mã địa điểm lưu kho hàng chờ thông quan dự kiến:", luu_kho, 0)?;
             self.press_tab()?;
 
-            // Patch 37.41: Phương tiện vận chuyển — chỉ nhập Ô THỨ 2 (n=1),
-            // format `{flight_code}/{DDMMM}`, date = ngay_khoi_hanh (fallback hang_den+3)
-            let flight_date = ngay_khoi_hanh.as_deref()
-                .or(data.ngay_hang_den.as_deref())
-                .unwrap_or("");
+            // Phương tiện vận chuyển (ô thứ 2, n=1).
+            // NHẬP KHẨU: lấy TRỰC TIẾP mã trên Thông báo hàng đến (KHÔNG format `/{DDMMM}`).
+            // Rule `{flight_code}/{DDMMM}` (phuong_tien_vc_ida) CHỈ dùng cho XUẤT KHẨU.
             let flight_code = data.phuong_tien_vc.as_deref().unwrap_or("").trim();
             if !flight_code.is_empty() {
-                match flight_rules::phuong_tien_vc_ida(flight_code, flight_date) {
-                    Some(s) => {
-                        progress(&format!("IDA: Phương tiện VC = {}", s), 83.0);
-                        if let Err(e) = self.set_field(form, "Phương tiện vận chuyển:", &s, 1) {
-                            ui_log(LogLevel::Warn, format!("⏭  Skip 'Phương tiện vận chuyển:': {}", e));
-                        }
-                    }
-                    None => {
-                        ui_log(LogLevel::Warn, format!(
-                            "⏭  Phương tiện VC: không parse được ngày '{}'", flight_date));
-                    }
+                progress(&format!("Phương tiện VC (NK, trực tiếp) = {}", flight_code), 83.0);
+                if let Err(e) = self.set_field(form, "Phương tiện vận chuyển:", flight_code, 1) {
+                    ui_log(LogLevel::Warn, format!("⏭  Skip 'Phương tiện vận chuyển:': {}", e));
                 }
             }
 

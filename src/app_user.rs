@@ -853,14 +853,17 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let window_frame = egui::Frame::window(&ctx.style())
         .fill(light_bg)
         .stroke(egui::Stroke::new(1.0_f32, light_border))
-        .inner_margin(egui::Margin::same(16.0_f32))
+        // lề trong 4 phía rộng hơn để content không sát mép (top nhiều hơn cho header).
+        .inner_margin(egui::Margin { left: 22.0, right: 22.0, top: 18.0, bottom: 20.0 })
+        .rounding(egui::Rounding::same(10.0_f32))
         .shadow(egui::epaint::Shadow::NONE);
 
     let mut open = true;
     let screen = ctx.screen_rect();
+    // chừa khoảng cách tới mép màn hình lớn hơn → modal không dính sát top/cạnh.
     let modal_size = egui::vec2(
-        (screen.width() - 40.0_f32).max(700.0_f32),
-        (screen.height() - 40.0_f32).max(440.0_f32),
+        (screen.width() - 64.0_f32).max(700.0_f32),
+        (screen.height() - 64.0_f32).max(440.0_f32),
     );
 
     let mut want_page: Option<(String, i32)> = None;
@@ -931,12 +934,31 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             let cols = ((pane_w / 232.0).floor() as usize).clamp(1, 5);
                             let gap = 8.0_f32;
                             let card_w = ((pane_w - gap * (cols as f32 - 1.0)) / cols as f32 - 0.5).max(120.0);
-                            for chunk in sec.fields.chunks(cols) {
+                            // Gói field vào các dòng, tôn trọng span (1 ô hoặc 2 ô) — wrap khi đầy.
+                            let span_of = |f: &crate::models::RField| -> usize {
+                                (f.span.unwrap_or(1).max(1) as usize).min(cols)
+                            };
+                            let mut rows: Vec<Vec<&crate::models::RField>> = Vec::new();
+                            let mut cur: Vec<&crate::models::RField> = Vec::new();
+                            let mut used = 0usize;
+                            for f in &sec.fields {
+                                let sp = span_of(f);
+                                if used + sp > cols && !cur.is_empty() {
+                                    rows.push(std::mem::take(&mut cur));
+                                    used = 0;
+                                }
+                                cur.push(f);
+                                used += sp;
+                            }
+                            if !cur.is_empty() { rows.push(cur); }
+                            for row in rows {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = gap;
-                                    for f in chunk {
+                                    for f in row {
+                                        let sp = span_of(f);
+                                        let w = card_w * sp as f32 + gap * (sp as f32 - 1.0);
                                         let selected = st.selected_key.as_deref() == Some(f.key.as_str());
-                                        let resp = recon_field_card(ui, f, selected, card_w, light_text, light_muted);
+                                        let resp = recon_field_card(ui, f, selected, w, light_text, light_muted);
                                         if let Some(note) = &f.note { resp.clone().on_hover_text(note); }
                                         if resp.clicked() {
                                             st.selected_key = Some(f.key.clone());
@@ -969,19 +991,23 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             ui.add_space(4.0);
                             let full_w = ui.available_width();
                             // header
-                            let _ = recon_item_row(ui, full_w, None, false, light_text, light_muted, true);
+                            let _ = recon_item_row(ui, full_w, None, None, light_text, light_muted, true);
                             for it in &model.items {
-                                let key = format!("item-{}", it.idx);
-                                let selected = st.selected_key.as_deref() == Some(key.as_str());
-                                let (resp, col) = recon_item_row(ui, full_w, Some(it), selected, light_text, light_muted, false);
-                                if resp.clicked() {
-                                    st.selected_key = Some(key);
-                                    // ô nào click → bbox ô đó (mô tả dùng chung bbox part).
-                                    let bbox = match col {
-                                        Some(3) => it.bbox_so_luong,
-                                        Some(4) => it.bbox_tri_gia,
-                                        Some(5) => it.bbox_xuat_xu,
-                                        _ => it.bbox_part,
+                                // ô đang chọn của DÒNG này (key = "item-{idx}-{col}") → chỉ tô 1 ô.
+                                let sel_col: Option<usize> = st.selected_key.as_deref().and_then(|k| {
+                                    k.strip_prefix(&format!("item-{}-", it.idx))
+                                        .and_then(|c| c.parse::<usize>().ok())
+                                });
+                                let (resp, col) = recon_item_row(ui, full_w, Some(it), sel_col, light_text, light_muted, false);
+                                if let (true, Some(c)) = (resp.clicked(), col) {
+                                    st.selected_key = Some(format!("item-{}-{}", it.idx, c));
+                                    // bbox đúng Ô được click.
+                                    let bbox = match c {
+                                        2 => it.bbox_description,
+                                        3 => it.bbox_so_luong,
+                                        4 => it.bbox_tri_gia,
+                                        5 => it.bbox_xuat_xu,
+                                        _ => it.bbox_part,              // 0 (#) / 1 (part number)
                                     };
                                     if let (Some(doc), Some(page), Some(bb)) =
                                         (it.doc.clone(), it.page, bbox) {
@@ -1019,6 +1045,15 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             if ui.small_button("➕").clicked() { st.zoom = (st.zoom + 0.15).min(3.0); }
                             ui.label(RichText::new(format!("{}%", (st.zoom * 100.0) as i32)).small().color(light_muted));
                             if ui.small_button("➖").clicked() { st.zoom = (st.zoom - 0.15).max(0.5); }
+                            ui.add_space(6.0);
+                            // Xoay preview 90° (ảnh + highlight cùng xoay) — để thử canh đúng chiều.
+                            if ui.small_button("🔄").on_hover_text("Xoay 90°").clicked() {
+                                st.rot = (st.rot + 1) % 4;
+                            }
+                            if st.rot != 0 {
+                                ui.label(RichText::new(format!("↻{}°", st.rot as i32 * 90))
+                                    .small().color(light_muted));
+                            }
                         });
                     });
                     ui.separator();
@@ -1056,26 +1091,56 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                 .auto_shrink([false, false]).show(ui, |ui| {
                                 match tex {
                                     Some(tex) => {
-                                        let nat = tex.size_vec2();
+                                        let nat = tex.size_vec2();          // px gốc (w,h)
+                                        let rot = (st.rot % 4) as usize;
+                                        let ang = rot as f32 * std::f32::consts::FRAC_PI_2;
                                         let disp_w = pane_w * st.zoom;
                                         let scale = disp_w / nat.x.max(1.0);
-                                        let disp = egui::vec2(disp_w, nat.y * scale);
-                                        let sized = egui::load::SizedTexture::new(tex.id(), disp);
-                                        let img = ui.add(egui::Image::new(sized));
+                                        let base = egui::vec2(nat.x * scale, nat.y * scale); // size TRƯỚC xoay
+                                        // khung chiếm chỗ SAU xoay (90°/270° thì đổi w↔h)
+                                        let alloc = if rot % 2 == 1 { egui::vec2(base.y, base.x) } else { base };
+                                        let (arect, _r) = ui.allocate_exact_size(alloc, egui::Sense::hover());
+                                        let center = arect.center();
+                                        // điểm trong "không gian ảnh hiển thị" (gốc trái-trên, size base) → màn hình
+                                        let to_screen = |ix: f32, iy: f32| -> egui::Pos2 {
+                                            let lx = ix - base.x / 2.0;
+                                            let ly = iy - base.y / 2.0;
+                                            let (s, c) = ang.sin_cos();
+                                            egui::pos2(center.x + lx * c - ly * s, center.y + lx * s + ly * c)
+                                        };
+                                        // vẽ ảnh (quad có texture) xoay quanh tâm
+                                        let mut mesh = egui::Mesh::with_texture(tex.id());
+                                        let cs = [to_screen(0.0, 0.0), to_screen(base.x, 0.0),
+                                                  to_screen(base.x, base.y), to_screen(0.0, base.y)];
+                                        let uvs = [egui::pos2(0.0, 0.0), egui::pos2(1.0, 0.0),
+                                                   egui::pos2(1.0, 1.0), egui::pos2(0.0, 1.0)];
+                                        for i in 0..4 {
+                                            mesh.vertices.push(egui::epaint::Vertex {
+                                                pos: cs[i], uv: uvs[i], color: Color32::WHITE });
+                                        }
+                                        mesh.indices.extend_from_slice(&[0u32, 1, 2, 0, 2, 3]);
+                                        ui.painter_at(arect).add(egui::Shape::mesh(mesh));
                                         let hi_data = st.hi.as_ref()
                                             .filter(|h| h.doc == doc_id && h.page == st.cur_page)
                                             .map(|h| (h.bbox, h.started));
                                         if let Some((bbox, started)) = hi_data {
                                             let [bx, by, bw, bh] = bbox;
-                                            // khung TO hơn bbox 1 chút + viền dày, nền nhạt (ko che chữ)
                                             let pad = 5.0_f32;
-                                            let hr = egui::Rect::from_min_size(
-                                                img.rect.min + egui::vec2(bx as f32 * scale - pad, by as f32 * scale - pad),
-                                                egui::vec2(bw as f32 * scale + pad * 2.0, bh as f32 * scale + pad * 2.0));
+                                            // 4 góc bbox (không gian ảnh) → màn hình, rồi lấy bao (xoay bội 90° vẫn vuông góc)
+                                            let x0 = bx as f32 * scale - pad; let y0 = by as f32 * scale - pad;
+                                            let x1 = (bx + bw) as f32 * scale + pad; let y1 = (by + bh) as f32 * scale + pad;
+                                            let pts = [to_screen(x0, y0), to_screen(x1, y0),
+                                                       to_screen(x1, y1), to_screen(x0, y1)];
+                                            let minx = pts.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+                                            let maxx = pts.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+                                            let miny = pts.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+                                            let maxy = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+                                            let hr = egui::Rect::from_min_max(
+                                                egui::pos2(minx, miny), egui::pos2(maxx, maxy));
                                             let t = started.elapsed().as_secs_f32();
                                             let a = if t < 1.8 { (0.10 + 0.10 * (t * 5.0).sin().abs()).clamp(0.0, 0.22) } else { 0.08 };
                                             let fill = Color32::from_rgba_unmultiplied(70, 200, 110, (a * 255.0) as u8);
-                                            ui.painter_at(img.rect).rect(hr, 3.0_f32, fill,
+                                            ui.painter_at(arect).rect(hr, 3.0_f32, fill,
                                                 egui::Stroke::new(3.0_f32, Color32::from_rgb(20, 160, 70)));
                                             if st.scroll_once {
                                                 ui.scroll_to_rect(hr.expand(40.0), Some(egui::Align::Center));
@@ -1129,21 +1194,30 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
 /// 1 dòng bảng hàng hóa (header nếu it=None). Trả (response, cột được click 0..5).
 fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RItem>,
-                  selected: bool, text_col: Color32, muted: Color32, header: bool)
+                  sel_col: Option<usize>, text_col: Color32, muted: Color32, header: bool)
                   -> (egui::Response, Option<usize>) {
     let h = if header { 24.0_f32 } else { 30.0_f32 };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(full_w, h), egui::Sense::click());
     let p = ui.painter_at(rect);
-    let bg = if header { Color32::from_rgb(238, 241, 246) }
-             else if selected { Color32::from_rgb(235, 242, 252) }
-             else if resp.hovered() { Color32::from_rgb(246, 248, 250) }
-             else { Color32::TRANSPARENT };
-    p.rect_filled(rect, 3.0_f32, bg);
-    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
-        egui::Stroke::new(0.5_f32, Color32::from_rgb(228, 231, 236)));
     // cột: STT | Part number | Mô tả | SL | Trị giá | X.xứ
     let cols = [0.0_f32, 0.07, 0.34, 0.66, 0.78, 0.92, 1.0];
     let xs: Vec<f32> = cols.iter().map(|c| rect.left() + full_w * *c).collect();
+    // nền: header xám; dòng thường chỉ sáng khi hover (KHÔNG tô nguyên dòng khi chọn nữa).
+    let bg = if header { Color32::from_rgb(238, 241, 246) }
+             else if resp.hovered() { Color32::from_rgb(246, 248, 250) }
+             else { Color32::TRANSPARENT };
+    p.rect_filled(rect, 3.0_f32, bg);
+    // TÔ NỀN Ô ĐƯỢC CHỌN (vẽ trước chữ) — chỉ đúng 1 ô, không phải cả dòng.
+    let cell_rect = |i: usize| egui::Rect::from_min_max(
+        egui::pos2(xs[i] + 1.0, rect.top() + 2.0),
+        egui::pos2(xs[i + 1] - 1.0, rect.bottom() - 2.0));
+    if let Some(c) = sel_col {
+        if c < 6 {
+            p.rect_filled(cell_rect(c), 3.0_f32, Color32::from_rgb(225, 236, 252));
+        }
+    }
+    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
+        egui::Stroke::new(0.5_f32, Color32::from_rgb(228, 231, 236)));
     let font = egui::FontId::proportional(if header { 10.5 } else { 11.5 });
     let col = if header { muted } else { text_col };
     let cy = rect.center().y;
@@ -1152,8 +1226,7 @@ fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RIt
         let maxc = (w / 6.2) as usize;
         let t = recon_trunc(s, maxc.max(2));
         let f = if strong { egui::FontId::proportional(if header {10.5} else {11.5}) } else { font.clone() };
-        p.text(egui::pos2(xs[i] + 4.0, cy), egui::Align2::LEFT_CENTER, &t, f,
-            if strong { col } else { col });
+        p.text(egui::pos2(xs[i] + 4.0, cy), egui::Align2::LEFT_CENTER, &t, f, col);
     };
     if header {
         for (i, s) in ["#", "Part number", "Mô tả hàng", "SL", "Trị giá", "X.xứ"].iter().enumerate() {
@@ -1166,9 +1239,14 @@ fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RIt
         cell(&p, 3, &it.so_luong, false);
         cell(&p, 4, &it.tri_gia, false);
         cell(&p, 5, &it.xuat_xu, false);
-        // chấm score ở mép phải
         if let Some(sc) = it.score {
             p.circle_filled(egui::pos2(rect.right() - 6.0, cy), 3.0, recon_score_color(sc));
+        }
+    }
+    // VIỀN ô được chọn (vẽ sau chữ để nổi lên trên).
+    if let Some(c) = sel_col {
+        if c < 6 {
+            p.rect_stroke(cell_rect(c), 3.0_f32, egui::Stroke::new(1.6_f32, Color32::from_rgb(40, 120, 220)));
         }
     }
     // xác định ô được click theo vị trí con trỏ
