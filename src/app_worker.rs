@@ -683,7 +683,8 @@ fn render_status_cell_worker(ui: &mut egui::Ui, row: &InvoiceRow, is_dark: bool)
             Color32::from_rgb(209, 213, 219),
             Color32::from_rgb(75, 85, 99),
         ),
-        InvoiceStatus::Queued | InvoiceStatus::AiProcessing => (
+        InvoiceStatus::Queued | InvoiceStatus::AiProcessing
+        | InvoiceStatus::AiDoneWaitOcr | InvoiceStatus::OcrDoneWaitAi => (
             Color32::from_rgb(120, 53, 15),
             Color32::from_rgb(254, 215, 170),
             Color32::from_rgb(217, 119, 6),

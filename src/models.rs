@@ -87,6 +87,10 @@ pub enum InvoiceStatus {
     Uploaded,
     Queued,
     AiProcessing,
+    /// AI đã trích xuất xong nhưng OCR (bước xử lý data còn lại) CHƯA xong → chưa tạo tờ khai được.
+    AiDoneWaitOcr,
+    /// OCR xong trước nhưng model AI CHƯA trả data.
+    OcrDoneWaitAi,
     Ready,
     /// Patch 37.63: AI xong nhưng cross-check không đạt (vd. số vận đơn mismatch)
     Warning,
@@ -101,6 +105,8 @@ impl InvoiceStatus {
             Self::Uploaded => "uploaded",
             Self::Queued => "queued",
             Self::AiProcessing => "ai_processing",
+            Self::AiDoneWaitOcr => "ai_done_cho_ocr",
+            Self::OcrDoneWaitAi => "ocr_done_cho_model",
             Self::Ready => "ready",
             Self::Warning => "warning",
             Self::EcusProcessing => "ecus_processing",
@@ -112,6 +118,8 @@ impl InvoiceStatus {
         match s {
             "queued" => Self::Queued,
             "ai_processing" => Self::AiProcessing,
+            "ai_done_cho_ocr" => Self::AiDoneWaitOcr,
+            "ocr_done_cho_model" => Self::OcrDoneWaitAi,
             "ready" => Self::Ready,
             "warning" => Self::Warning,
             "ecus_processing" => Self::EcusProcessing,
@@ -125,6 +133,8 @@ impl InvoiceStatus {
             Self::Uploaded => "Chờ xử lý",
             Self::Queued => "Đang xử lý data",
             Self::AiProcessing => "Đang xử lý data",
+            Self::AiDoneWaitOcr => "Model AI đã trích xuất · chờ OCR",
+            Self::OcrDoneWaitAi => "Đã OCR · chờ model AI",
             Self::Ready => "Chờ tạo tờ khai",
             Self::Warning => "Cảnh báo (mismatch)",
             Self::EcusProcessing => "Đang tạo tờ khai",
@@ -136,7 +146,8 @@ impl InvoiceStatus {
         matches!(self, Self::Uploaded | Self::Ready | Self::Done | Self::Error)
     }
     pub fn is_processing(&self) -> bool {
-        matches!(self, Self::Queued | Self::AiProcessing | Self::EcusProcessing)
+        matches!(self, Self::Queued | Self::AiProcessing | Self::EcusProcessing
+            | Self::AiDoneWaitOcr | Self::OcrDoneWaitAi)
     }
     /// Patch 37.63: Warning invoice → WORKER skip ECUS, cho AI chạy bình thường.
     pub fn is_warning(&self) -> bool {
@@ -148,6 +159,8 @@ impl InvoiceStatus {
             Self::Uploaded => return None,
             Self::Queued => (C::from_rgb(255, 243, 205), C::from_rgb(85, 70, 30)),
             Self::AiProcessing => (C::from_rgb(255, 225, 150), C::from_rgb(110, 85, 25)),
+            Self::AiDoneWaitOcr => (C::from_rgb(255, 236, 190), C::from_rgb(95, 80, 30)),
+            Self::OcrDoneWaitAi => (C::from_rgb(230, 235, 255), C::from_rgb(50, 60, 95)),
             Self::Ready => (C::from_rgb(220, 240, 220), C::from_rgb(40, 70, 40)),
             Self::Warning => (C::from_rgb(255, 230, 190), C::from_rgb(120, 85, 20)),
             Self::EcusProcessing => (C::from_rgb(205, 230, 255), C::from_rgb(35, 65, 100)),
@@ -162,6 +175,8 @@ impl InvoiceStatus {
             Self::Uploaded => (C::from_rgb(90, 90, 100), C::from_rgb(180, 180, 190)),
             Self::Queued => (C::from_rgb(130, 95, 20), C::from_rgb(230, 190, 80)),
             Self::AiProcessing => (C::from_rgb(160, 100, 20), C::from_rgb(240, 180, 60)),
+            Self::AiDoneWaitOcr => (C::from_rgb(150, 110, 30), C::from_rgb(235, 190, 90)),
+            Self::OcrDoneWaitAi => (C::from_rgb(60, 80, 160), C::from_rgb(150, 175, 240)),
             Self::Ready => (C::from_rgb(40, 110, 50), C::from_rgb(140, 220, 150)),
             Self::Warning => (C::from_rgb(180, 110, 30), C::from_rgb(255, 180, 60)),
             Self::EcusProcessing => (C::from_rgb(30, 85, 160), C::from_rgb(130, 180, 240)),
@@ -499,6 +514,9 @@ pub enum WorkerMsg {
     /// WORKER → nếu scheduler Running + Sleeping đã bật next_scan_at = 0 → trigger scan;
     /// Running + job hoặc Idle → chỉ log.
     NewUpload { owner_id: i64, flow: String, folder_name: String, count: usize },
+    /// OCR queue đổi trạng thái tổng hợp (AI+OCR) của 1 hồ sơ → USER/WORKER refetch để
+    /// nhãn hồ sơ cập nhật live (chờ OCR → đã OCR → chờ tạo tờ khai).
+    OcrStatusChanged { owner_id: i64 },
     /// Patch 37.63.7: Backend relay progress ECUS automation từ WORKER tới USER.
     /// USER tool (owner_id = mình) update bảng realtime (cột Chi tiết/Tiến độ).
     UserInvoiceProgress {
@@ -666,6 +684,25 @@ pub struct RItem {
     #[serde(default)] pub bbox_so_luong: Option<[i32; 4]>,
     #[serde(default)] pub bbox_tri_gia: Option<[i32; 4]>,
     #[serde(default)] pub bbox_xuat_xu: Option<[i32; 4]>,
+    // Score RIÊNG từng ô (0..100) — chấm điểm + màu chấm/highlight theo từng ô.
+    #[serde(default)] pub score_part: Option<i32>,
+    #[serde(default)] pub score_description: Option<i32>,
+    #[serde(default)] pub score_so_luong: Option<i32>,
+    #[serde(default)] pub score_tri_gia: Option<i32>,
+    #[serde(default)] pub score_xuat_xu: Option<i32>,
+}
+
+impl RItem {
+    /// bbox + score của 1 ô theo cột (0=#/part,1=part,2=mô tả,3=SL,4=trị giá,5=xuất xứ).
+    pub fn cell(&self, col: usize) -> (Option<[i32; 4]>, Option<i32>) {
+        match col {
+            2 => (self.bbox_description, self.score_description),
+            3 => (self.bbox_so_luong, self.score_so_luong),
+            4 => (self.bbox_tri_gia, self.score_tri_gia),
+            5 => (self.bbox_xuat_xu, self.score_xuat_xu),
+            _ => (self.bbox_part, self.score_part), // 0 (#) / 1 (part number)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

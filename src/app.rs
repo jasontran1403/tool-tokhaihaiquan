@@ -236,6 +236,9 @@ pub struct ReconcileDialog {
     pub zoom: f32,
     /// số lần xoay 90° THEO CHIỀU KIM ĐỒNG HỒ cho preview (0..3) — để thử canh highlight.
     pub rot: u8,
+    /// true → ép cột form bên trái cuộn về ĐẦU TRANG (áp dụng khi vừa mở modal; egui nhớ
+    /// offset cũ theo id nên lần mở sau bị tụt xuống nếu không reset).
+    pub reset_scroll: bool,
 }
 
 /// Highlight bbox đang hiển thị bên phải.
@@ -244,6 +247,8 @@ pub struct ReconcileHi {
     pub page: i32,
     pub bbox: [i32; 4],         // [x,y,w,h] px @150 DPI
     pub started: std::time::Instant,
+    /// Điểm định vị (0..100) của field/ô → màu khung highlight (xanh ≥90 / cam ≥50 / đỏ).
+    pub score: i32,
 }
 
 /// Kết quả async gửi về từ thread fetch (model / ảnh trang).
@@ -1075,6 +1080,7 @@ impl ToKhaiApp {
             page_tex: std::collections::HashMap::new(),
             pending: std::collections::HashSet::new(),
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
+            reset_scroll: true,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());
@@ -2388,6 +2394,17 @@ impl ToKhaiApp {
                         UiRole::User if is_me => {
                             self.sync_user_state_once();
                         }
+                        _ => {}
+                    }
+                }
+                WorkerMsg::OcrStatusChanged { owner_id } => {
+                    // OCR 1 hồ sơ xong (hoặc đổi trạng thái tổng hợp) → refetch để nhãn live.
+                    // Không log để tránh spam (OCR nhiều hồ sơ).
+                    let is_me = self.auth.as_ref()
+                        .map(|a| a.user.id == owner_id).unwrap_or(false);
+                    match self.ui_role {
+                        UiRole::Worker => self.sync_worker_state_once(),
+                        UiRole::User if is_me => self.sync_user_state_once(),
                         _ => {}
                     }
                 }

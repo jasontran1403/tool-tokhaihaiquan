@@ -121,7 +121,7 @@ fn render_ai_data_dialog(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 ui.label(RichText::new(&dlg.invoice_no).monospace().strong().size(13.0));
                 let avail = ui.available_width();
                 ui.add_space((avail - 160.0_f32).max(0.0));
-                if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(12.5))
+                if ui.add(egui::Button::new(RichText::new("× Đóng").size(12.5))
                         .rounding(4.0_f32)).clicked() { dismiss = true; }
             });
             ui.separator();
@@ -247,7 +247,7 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(14.0)
+                        if ui.add(egui::Button::new(RichText::new("× Đóng").size(14.0)
                                 .color(Color32::WHITE).strong())
                                 .fill(Color32::from_rgb(90, 100, 120))
                                 .rounding(6.0))
@@ -303,7 +303,7 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
                         dismiss = true;
                     }
                     ui.add_space(8.0);
-                    if ui.add(egui::Button::new(RichText::new("✕ Đóng").size(13.0)
+                    if ui.add(egui::Button::new(RichText::new("× Đóng").size(13.0)
                             .color(Color32::WHITE))
                             .fill(Color32::from_rgb(90, 100, 120))
                             .rounding(6.0))
@@ -854,7 +854,7 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         .fill(light_bg)
         .stroke(egui::Stroke::new(1.0_f32, light_border))
         // lề trong 4 phía rộng hơn để content không sát mép (top nhiều hơn cho header).
-        .inner_margin(egui::Margin { left: 22.0, right: 22.0, top: 18.0, bottom: 20.0 })
+        .inner_margin(egui::Margin { left: 24.0, right: 24.0, top: 22.0, bottom: 22.0 })
         .rounding(egui::Rounding::same(10.0_f32))
         .shadow(egui::epaint::Shadow::NONE);
 
@@ -862,11 +862,12 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let screen = ctx.screen_rect();
     // chừa khoảng cách tới mép màn hình lớn hơn → modal không dính sát top/cạnh.
     let modal_size = egui::vec2(
-        (screen.width() - 64.0_f32).max(700.0_f32),
-        (screen.height() - 64.0_f32).max(440.0_f32),
+        (screen.width() - 72.0_f32).max(700.0_f32),
+        (screen.height() - 90.0_f32).max(440.0_f32),
     );
 
     let mut want_page: Option<(String, i32)> = None;
+    let mut close_clicked = false;
     let model_opt = st.model.clone();
 
     if st.cur_doc.is_none() {
@@ -878,19 +879,37 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         }
     }
 
-    egui::Window::new(
-            RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
-                .color(light_text).strong())
+    // Tắt title-bar mặc định (dính sát mép) → tự vẽ header có margin + nút đóng.
+    egui::Window::new(format!("recon-{}", st.invoice_no))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .title_bar(true)
+        .title_bar(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
         .fixed_size(modal_size)
         .frame(window_frame)
         .show(ctx, |ui| {
             *ui.visuals_mut() = egui::Visuals::light();
             ui.visuals_mut().override_text_color = Some(light_text);
+
+            // Header tự vẽ: cách mép trên rõ ràng + tiêu đề + nút ✕.
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
+                    .size(16.0).strong().color(light_text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // "×" (U+00D7) có trong font mặc định — "✕" cũ bị thiếu glyph (hiện ô □).
+                    if ui.add(egui::Button::new(RichText::new("×").size(20.0).color(light_muted))
+                        .frame(false).min_size(egui::vec2(28.0, 28.0)))
+                        .on_hover_text("Đóng").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
 
             if st.loading {
                 ui.vertical_centered(|ui| {
@@ -921,8 +940,14 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 // ─────────── LEFT: form card grid + bảng hàng hóa ───────────
                 ui.allocate_ui_with_layout(egui::vec2(left_w, avail_h),
                     egui::Layout::top_down(egui::Align::Min), |ui| {
-                    egui::ScrollArea::vertical().id_source("recon_left")
-                        .auto_shrink([false, false]).show(ui, |ui| {
+                    // Mở modal → ép cuộn về đầu trang (egui nhớ offset cũ theo id_source).
+                    let mut left_sa = egui::ScrollArea::vertical().id_source("recon_left")
+                        .auto_shrink([false, false]);
+                    if st.reset_scroll {
+                        left_sa = left_sa.vertical_scroll_offset(0.0);
+                        st.reset_scroll = false;
+                    }
+                    left_sa.show(ui, |ui| {
                         ui.add_space(2.0);
                         for sec in &model.sections {
                             ui.add_space(10.0);
@@ -970,6 +995,7 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                                 st.hi = Some(crate::app::ReconcileHi {
                                                     doc: doc.clone(), page, bbox: f.bbox.unwrap(),
                                                     started: std::time::Instant::now(),
+                                                    score: f.score.unwrap_or(100),
                                                 });
                                                 st.scroll_once = true;
                                                 want_page = Some((doc, page));
@@ -1001,21 +1027,16 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                 let (resp, col) = recon_item_row(ui, full_w, Some(it), sel_col, light_text, light_muted, false);
                                 if let (true, Some(c)) = (resp.clicked(), col) {
                                     st.selected_key = Some(format!("item-{}-{}", it.idx, c));
-                                    // bbox đúng Ô được click.
-                                    let bbox = match c {
-                                        2 => it.bbox_description,
-                                        3 => it.bbox_so_luong,
-                                        4 => it.bbox_tri_gia,
-                                        5 => it.bbox_xuat_xu,
-                                        _ => it.bbox_part,              // 0 (#) / 1 (part number)
-                                    };
+                                    // bbox + score đúng Ô được click.
+                                    let (bbox, cell_score) = it.cell(c);
                                     if let (Some(doc), Some(page), Some(bb)) =
                                         (it.doc.clone(), it.page, bbox) {
                                         st.cur_doc = Some(doc.clone());
                                         st.cur_page = page;
                                         st.hi = Some(crate::app::ReconcileHi {
                                             doc: doc.clone(), page, bbox: bb,
-                                            started: std::time::Instant::now() });
+                                            started: std::time::Instant::now(),
+                                            score: cell_score.unwrap_or(100) });
                                         st.scroll_once = true;
                                         want_page = Some((doc, page));
                                     } else { st.hi = None; }
@@ -1042,17 +1063,25 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("➕").clicked() { st.zoom = (st.zoom + 0.15).min(3.0); }
-                            ui.label(RichText::new(format!("{}%", (st.zoom * 100.0) as i32)).small().color(light_muted));
-                            if ui.small_button("➖").clicked() { st.zoom = (st.zoom - 0.15).max(0.5); }
-                            ui.add_space(6.0);
-                            // Xoay preview 90° (ảnh + highlight cùng xoay) — để thử canh đúng chiều.
-                            if ui.small_button("🔄").on_hover_text("Xoay 90°").clicked() {
-                                st.rot = (st.rot + 1) % 4;
+                            // Giữ nguyên glyph (các emoji này render OK); chỉ đồng đều size + spacing
+                            // cho cân đối, và đưa góc xoay vào hover để toolbar KHÔNG nhảy layout.
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let zb = egui::vec2(26.0, 22.0);
+                            if ui.add_sized(zb, egui::Button::new(RichText::new("➕").size(12.5))).clicked() {
+                                st.zoom = (st.zoom + 0.15).min(3.0);
                             }
-                            if st.rot != 0 {
-                                ui.label(RichText::new(format!("↻{}°", st.rot as i32 * 90))
-                                    .small().color(light_muted));
+                            ui.label(RichText::new(format!("{}%", (st.zoom * 100.0) as i32))
+                                .small().color(light_muted));
+                            if ui.add_sized(zb, egui::Button::new(RichText::new("➖").size(12.5))).clicked() {
+                                st.zoom = (st.zoom - 0.15).max(0.5);
+                            }
+                            ui.add_space(4.0);
+                            // Xoay preview 90° (ảnh + highlight cùng xoay).
+                            let rtip = if st.rot == 0 { "Xoay 90°".to_string() }
+                                       else { format!("Xoay 90° (đang {}°)", st.rot as i32 * 90) };
+                            if ui.add_sized(zb, egui::Button::new(RichText::new("🔄").size(12.5)))
+                                .on_hover_text(rtip).clicked() {
+                                st.rot = (st.rot + 1) % 4;
                             }
                         });
                     });
@@ -1078,6 +1107,14 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                             let key = (doc_id.clone(), st.cur_page);
                             let tex = st.page_tex.get(&key).cloned();
                             let page_count = cur_doc_meta.map(|d| d.page_count).unwrap_or(1).max(1);
+                            // bbox được backend tính trong KHÔNG GIAN page_size (owi/ocr_json).
+                            // Lấy page_size trang hiện tại để scale highlight theo ĐÚNG hệ đó,
+                            // KHÔNG theo kích thước thật của texture (có thể lệch dims với ocr_json
+                            // → highlight lệch). 0 = không có → fallback về nat phía dưới.
+                            let (pg_w, pg_h) = cur_doc_meta
+                                .and_then(|d| d.page_sizes.get(st.cur_page as usize).copied())
+                                .map(|p| (p[0] as f32, p[1] as f32))
+                                .unwrap_or((0.0, 0.0));
                             if page_count > 1 {
                                 ui.horizontal(|ui| {
                                     if ui.small_button("◀").clicked() && st.cur_page > 0 { st.cur_page -= 1; }
@@ -1097,6 +1134,13 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                         let disp_w = pane_w * st.zoom;
                                         let scale = disp_w / nat.x.max(1.0);
                                         let base = egui::vec2(nat.x * scale, nat.y * scale); // size TRƯỚC xoay
+                                        // Hệ số map bbox → ảnh hiển thị theo PAGE_SIZE (hệ của bbox),
+                                        // KHÔNG theo nat. Nếu ảnh phục vụ lệch dims với ocr_json, ảnh vẫn
+                                        // phủ kín base, còn bbox map theo page_size nên vẫn đúng vị trí.
+                                        let pw = if pg_w > 1.0 { pg_w } else { nat.x };
+                                        let ph = if pg_h > 1.0 { pg_h } else { nat.y };
+                                        let sx = base.x / pw.max(1.0);
+                                        let sy = base.y / ph.max(1.0);
                                         // khung chiếm chỗ SAU xoay (90°/270° thì đổi w↔h)
                                         let alloc = if rot % 2 == 1 { egui::vec2(base.y, base.x) } else { base };
                                         let (arect, _r) = ui.allocate_exact_size(alloc, egui::Sense::hover());
@@ -1122,13 +1166,13 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                         ui.painter_at(arect).add(egui::Shape::mesh(mesh));
                                         let hi_data = st.hi.as_ref()
                                             .filter(|h| h.doc == doc_id && h.page == st.cur_page)
-                                            .map(|h| (h.bbox, h.started));
-                                        if let Some((bbox, started)) = hi_data {
+                                            .map(|h| (h.bbox, h.started, h.score));
+                                        if let Some((bbox, started, hscore)) = hi_data {
                                             let [bx, by, bw, bh] = bbox;
                                             let pad = 5.0_f32;
                                             // 4 góc bbox (không gian ảnh) → màn hình, rồi lấy bao (xoay bội 90° vẫn vuông góc)
-                                            let x0 = bx as f32 * scale - pad; let y0 = by as f32 * scale - pad;
-                                            let x1 = (bx + bw) as f32 * scale + pad; let y1 = (by + bh) as f32 * scale + pad;
+                                            let x0 = bx as f32 * sx - pad; let y0 = by as f32 * sy - pad;
+                                            let x1 = (bx + bw) as f32 * sx + pad; let y1 = (by + bh) as f32 * sy + pad;
                                             let pts = [to_screen(x0, y0), to_screen(x1, y0),
                                                        to_screen(x1, y1), to_screen(x0, y1)];
                                             let minx = pts.iter().map(|p| p.x).fold(f32::MAX, f32::min);
@@ -1139,9 +1183,13 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                                                 egui::pos2(minx, miny), egui::pos2(maxx, maxy));
                                             let t = started.elapsed().as_secs_f32();
                                             let a = if t < 1.8 { (0.10 + 0.10 * (t * 5.0).sin().abs()).clamp(0.0, 0.22) } else { 0.08 };
-                                            let fill = Color32::from_rgba_unmultiplied(70, 200, 110, (a * 255.0) as u8);
+                                            // Màu khung theo điểm định vị: xanh = đúng, cam = cảnh
+                                            // báo (có thể sai ô), đỏ = định vị kém.
+                                            let hc = recon_score_color(hscore);
+                                            let fill = Color32::from_rgba_unmultiplied(
+                                                hc.r(), hc.g(), hc.b(), (a * 255.0) as u8);
                                             ui.painter_at(arect).rect(hr, 3.0_f32, fill,
-                                                egui::Stroke::new(3.0_f32, Color32::from_rgb(20, 160, 70)));
+                                                egui::Stroke::new(3.0_f32, hc));
                                             if st.scroll_once {
                                                 ui.scroll_to_rect(hr.expand(40.0), Some(egui::Align::Center));
                                                 st.scroll_once = false;
@@ -1172,6 +1220,8 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 });
             });
         });
+
+    if close_clicked { open = false; }
 
     if open {
         if want_page.is_none() {
@@ -1221,8 +1271,10 @@ fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RIt
     let font = egui::FontId::proportional(if header { 10.5 } else { 11.5 });
     let col = if header { muted } else { text_col };
     let cy = rect.center().y;
+    // chừa chỗ bên phải mỗi ô cho chấm score (giống card field) ở dòng dữ liệu.
+    let dot_reserve = if header { 0.0_f32 } else { 13.0_f32 };
     let cell = |p: &egui::Painter, i: usize, s: &str, strong: bool| {
-        let w = xs[i + 1] - xs[i] - 8.0;
+        let w = xs[i + 1] - xs[i] - 8.0 - dot_reserve;
         let maxc = (w / 6.2) as usize;
         let t = recon_trunc(s, maxc.max(2));
         let f = if strong { egui::FontId::proportional(if header {10.5} else {11.5}) } else { font.clone() };
@@ -1239,8 +1291,13 @@ fn recon_item_row(ui: &mut egui::Ui, full_w: f32, it: Option<&crate::models::RIt
         cell(&p, 3, &it.so_luong, false);
         cell(&p, 4, &it.tri_gia, false);
         cell(&p, 5, &it.xuat_xu, false);
-        if let Some(sc) = it.score {
-            p.circle_filled(egui::pos2(rect.right() - 6.0, cy), 3.0, recon_score_color(sc));
+        // Chấm điểm RIÊNG từng ô — CÙNG KIỂU chấm trên card field (bán kính 3.5, canh giữa
+        // chiều dọc, nằm sát mép phải ô). Ô định vị được mới có chấm; màu theo điểm.
+        for col in 1..6usize {
+            let (bbox, sc) = it.cell(col);
+            if let (Some(_), Some(s)) = (bbox, sc) {
+                p.circle_filled(egui::pos2(xs[col + 1] - 7.0, cy), 3.5, recon_score_color(s));
+            }
         }
     }
     // VIỀN ô được chọn (vẽ sau chữ để nổi lên trên).
@@ -1284,7 +1341,7 @@ fn render_delete_confirm_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
             ).color(Color32::from_rgb(220, 150, 60)).size(12.5));
             ui.add_space(14.0_f32);
             ui.horizontal(|ui| {
-                if ui.add(egui::Button::new(RichText::new("✕ Hủy").size(13.5))
+                if ui.add(egui::Button::new(RichText::new("× Hủy").size(13.5))
                     .rounding(4.0)).clicked() { cancel = true; }
                 ui.add_space(8.0_f32);
                 if ui.add(egui::Button::new(RichText::new("🗑 Xóa").size(13.5)

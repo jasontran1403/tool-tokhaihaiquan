@@ -321,6 +321,19 @@ fn run_loop(
                     continue;
                 }
 
+                // OCR queue đổi trạng thái tổng hợp 1 hồ sơ → báo app refetch để nhãn live.
+                if ev.event == "ocr_status" {
+                    let owner_id = ev.owner_id.unwrap_or(0);
+                    let _ = msg_tx.send(WorkerMsg::OcrStatusChanged { owner_id });
+                    hub.deliver(ev);
+                    continue;
+                }
+                // ocr_queue chỉ là chỉ báo hàng đợi (đang OCR … còn N chờ) — relay cho UI.
+                if ev.event == "ocr_queue" {
+                    hub.deliver(ev);
+                    continue;
+                }
+
                 // Patch 37.63.42: ecus_batch_done — WORKER finish batch → USER popup
                 if ev.event == "ecus_batch_done" {
                     let _ = msg_tx.send(WorkerMsg::EcusBatchDone {

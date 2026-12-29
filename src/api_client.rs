@@ -696,7 +696,8 @@ impl ApiClient {
     /// HANDOFF v5: lấy model ĐỐI CHIẾU (field + nguồn + score + bbox) cho 1 invoice.
     pub fn get_reconcile(&self, invoice_no: &str) -> Result<crate::models::ReconcileModel> {
         let url = format!("{}/api/user/reconcile/{}", self.base_url, urlencoding(invoice_no));
-        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+        // Lần mở đầu BE có thể chạy OCR đồng bộ (AWB/MAIN) nếu chưa có → cho timeout rộng hơn.
+        let resp = self.with_auth(self.http.get(&url).timeout(Duration::from_secs(120)))
             .send().map_err(|e| anyhow!("Network: {}", e))?;
         if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
         if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
