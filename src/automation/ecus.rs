@@ -86,7 +86,6 @@ impl EcusDriver {
     }
 
     pub fn open_eda(&self) -> Result<Locator> {
-        use crate::models::{ui_log, ui_log_info, LogLevel};
         let __t_open_eda = std::time::Instant::now();
         let __r = self.open_eda_impl();
         timing::record_step("open_eda", "Form.EDA", StepKind::Full,
@@ -360,7 +359,7 @@ impl EcusDriver {
         let skip_to_dsh     = matches!(start_step, EcusStartStep::DanhSachHang);
 
         // Compute ngay_khoi_hanh (fallback = ngay_hang_den + 3 nếu AI null)
-        let ngay_khoi_hanh: Option<String> = data.ngay_khoi_hanh.clone().or_else(|| {
+        let _ngay_khoi_hanh: Option<String> = data.ngay_khoi_hanh.clone().or_else(|| {
             data.ngay_hang_den.as_deref().and_then(|d| flight_rules::add_days_ddmmyyyy(d, 3))
         });
 
@@ -1283,7 +1282,6 @@ impl EcusDriver {
     }
 
     fn scroll_form_to_bottom_impl(&self, form: &Locator) {
-        use crate::models::ui_log_info;
         let _ = form.focus_main();
         thread::sleep(Duration::from_millis(100));
         let _ = send_ctrl_end();
@@ -1468,7 +1466,6 @@ impl EcusDriver {
     ///
     /// Strategy: tìm pane 'C1TrueDBGrid1' → SINGLE click sát đáy grid (empty area).
     fn focus_danh_sach_hang_grid(&self, form: &Locator) -> Result<()> {
-        use crate::models::ui_log_info;
         let __t = std::time::Instant::now();
         let __r = self.focus_danh_sach_hang_grid_impl(form);
         timing::record_step("focus_danh_sach_hang_grid", "Grid.DSH", StepKind::Full,
@@ -3962,14 +3959,14 @@ fn attach_form_with_retry(title_contains: &str) -> Result<Locator> {
     // trước attempt đầu → form mở nhanh (300ms) vẫn phải chờ 500ms → lãng phí.
     // Giờ poll 80ms × 100 = max 8s, exit ngay khi form sẵn sàng. Tiết kiệm ~400ms/invoice
     // × 5 invoice = ~2s/JOB (×2 vì open_eda + open_ida mỗi khi switchFlow).
-    let mut last_err: Option<anyhow::Error> = None;
     let deadline = std::time::Instant::now() + Duration::from_millis(8000);
     // Attempt NGAY lập tức trước khi sleep — nếu form mở sẵn do action trước (vd. menu
-    // click xử lý trong < 80ms) thì return luôn.
-    match Locator::attach(title_contains) {
+    // click xử lý trong < 80ms) thì return luôn. Dùng luôn kết quả này để khởi tạo last_err
+    // (tránh gán None thừa không bao giờ đọc tới).
+    let mut last_err: Option<anyhow::Error> = match Locator::attach(title_contains) {
         Ok(loc) => return Ok(loc),
-        Err(e) => last_err = Some(e),
-    }
+        Err(e) => Some(e),
+    };
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(80));
         match Locator::attach(title_contains) {
