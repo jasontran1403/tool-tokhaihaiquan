@@ -253,6 +253,25 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             }
         });
 
+        // Export master data cho ECUS5 — gom hàng NHẬP/XUẤT của TẤT CẢ invoice đang có,
+        // khử trùng theo Mã SP, cho chọn loại nào → ra file loại đó.
+        let export_menu = ui.menu_button(
+            RichText::new("Export master").size(11.5).strong(),
+            |ui| {
+                ui.label(RichText::new("Xuất master cho ECUS5").size(11.0).weak());
+                if ui.button("Hàng NHẬP").clicked() {
+                    ui.close_menu();
+                    app.action_worker_export_master("IMPORT");
+                }
+                if ui.button("Hàng XUẤT").clicked() {
+                    ui.close_menu();
+                    app.action_worker_export_master("EXPORT");
+                }
+            },
+        );
+        export_menu.response.on_hover_text(
+            "Gom Mã SP/Tên/ĐVT/Mã HS từ HANG NHẬP/XUẤT của tất cả invoice → file master ECUS5");
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
                     .min_size(egui::vec2(100.0_f32, BTN_H_W))).clicked()

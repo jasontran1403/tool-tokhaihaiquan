@@ -1632,6 +1632,52 @@ impl ToKhaiApp {
         }
     }
 
+    /// WORKER export master data cho ECUS5: gom hàng NHẬP/XUẤT của TẤT CẢ invoice đang có
+    /// theo flow, khử trùng Mã SP → .xlsx, cho user chọn nơi lưu.
+    pub fn action_worker_export_master(&mut self, flow: &str) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let label = if flow.eq_ignore_ascii_case("IMPORT") { "NHẬP" } else { "XUẤT" };
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => { self.flash(format!("API lỗi: {}", e), Color32::from_rgb(220, 90, 90)); return; }
+        };
+        api.set_token(Some(auth.token));
+        self.push_log(LogLevel::Info, format!("Đang export master hàng {}...", label));
+        match api.worker_export_master(flow) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    self.flash(format!("Không có dữ liệu hàng {} để export", label),
+                        Color32::from_rgb(220, 160, 70));
+                    return;
+                }
+                let default_name = if flow.eq_ignore_ascii_case("IMPORT") {
+                    "MASTER HANG NHAP - ECUS5.xlsx"
+                } else { "MASTER HANG XUAT - ECUS5.xlsx" };
+                match rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter("Excel", &["xlsx"])
+                    .save_file()
+                {
+                    Some(path) => match std::fs::write(&path, &bytes) {
+                        Ok(_) => {
+                            self.push_log(LogLevel::Success,
+                                format!("Đã export master hàng {} → {}", label, path.display()));
+                            self.flash(format!("Đã export master hàng {}", label),
+                                Color32::from_rgb(90, 180, 110));
+                        }
+                        Err(e) => self.flash(format!("Ghi file lỗi: {}", e),
+                            Color32::from_rgb(220, 90, 90)),
+                    },
+                    None => { /* user hủy dialog */ }
+                }
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Export master lỗi: {}", e));
+                self.flash(format!("Export lỗi: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
+    }
+
     /// Patch 37.63.27: WORKER bấm "Reset ALL" (dev-only) → xóa toàn bộ:
     ///  - Backend: invoice + batch + notification + storage folder
     ///  - Local WORKER SQLite: tất cả invoice

@@ -694,6 +694,19 @@ impl ApiClient {
         Ok(Some((f.name.clone(), bytes)))
     }
 
+    /// Export master data cho ECUS5: gom hàng NHẬP/XUẤT của TẤT CẢ invoice theo flow
+    /// ("IMPORT"/"EXPORT"), khử trùng theo Mã SP. Trả bytes .xlsx.
+    pub fn worker_export_master(&self, flow: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/api/worker/export-master?flow={}", self.base_url, flow);
+        let resp = self.with_auth(self.http.get(&url).timeout(Duration::from_secs(300)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("HTTP {}: {}", resp.status(), resp.text().unwrap_or_default()));
+        }
+        Ok(resp.bytes().map_err(|e| anyhow!("bytes: {}", e))?.to_vec())
+    }
+
     /// Patch 37.63.19: USER fetch AI data JSON của 1 invoice. Click badge folder (khi
     /// AI xong) → mở modal hiển thị dữ liệu trích xuất.
     pub fn get_my_invoice_ai_data(&self, invoice_no: &str) -> Result<serde_json::Value> {
