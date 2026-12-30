@@ -1174,7 +1174,8 @@ impl ToKhaiApp {
             .filter(|id| !session.processed_ids.contains(id))
             .filter_map(|id| {
                 self.rows_all.iter().find(|r| r.id == *id).and_then(|r| {
-                    if r.status == InvoiceStatus::Ready {
+                    // AI xong (xlsx sẵn) là chạy ECUS được — không chờ OCR.
+                    if r.status.is_ready_to_create() {
                         let rank = if r.flow == FlowType::Export { 0u8 } else { 1u8 };
                         Some((*id, rank))
                     } else { None }
@@ -1322,10 +1323,10 @@ impl ToKhaiApp {
         // → backend ids (từ server_invoices; local id ≠ backend id).
         let rows = self.display_rows();
         let sel_nos: std::collections::HashSet<String> = rows.iter()
-            .filter(|r| sel.contains(&r.id) && r.status == InvoiceStatus::Ready)
+            .filter(|r| sel.contains(&r.id) && r.status.is_ready_to_create())
             .map(|r| r.invoice_no.clone()).filter(|s| !s.is_empty()).collect();
         if sel_nos.is_empty() {
-            self.flash("Chỉ tạo được tờ khai cho invoice đã xử lý xong data",
+            self.flash("Chỉ tạo được tờ khai cho invoice đã trích xuất xong (có xlsx)",
                        Color32::from_rgb(230, 150, 60));
             return;
         }
@@ -1361,6 +1362,53 @@ impl ToKhaiApp {
             Err(e) => {
                 self.push_log(LogLevel::Error, format!("Tạo tờ khai lỗi: {}", e));
                 self.flash(format!("Lỗi tạo tờ khai: {}", e), Color32::from_rgb(220, 90, 90));
+            }
+        }
+    }
+
+    /// USER chọn invoice LỖI → bấm "Xử lý lại": backend reset error→ready rồi gửi lại worker.
+    pub fn action_user_reprocess_errors(&mut self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let sel = self.selected_user_delete.clone();
+        let rows = self.display_rows();
+        let sel_nos: std::collections::HashSet<String> = rows.iter()
+            .filter(|r| sel.contains(&r.id) && r.status == InvoiceStatus::Error)
+            .map(|r| r.invoice_no.clone()).filter(|s| !s.is_empty()).collect();
+        if sel_nos.is_empty() {
+            self.flash("Chọn invoice đang LỖI để xử lý lại", Color32::from_rgb(230, 150, 60));
+            return;
+        }
+        let ids: Vec<i64> = self.server_invoices.iter()
+            .filter(|r| sel_nos.contains(&r.invoice_no))
+            .map(|r| r.id).collect();
+        if ids.is_empty() {
+            self.push_log(LogLevel::Warn, "⚠ Không map được invoice với server — đồng bộ lại rồi thử");
+            return;
+        }
+        let api = match crate::api_client::ApiClient::new() {
+            Ok(a) => a,
+            Err(e) => { self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e)); return; }
+        };
+        api.set_token(Some(auth.token));
+        match api.reprocess_tokhai(&ids) {
+            Ok(res) => {
+                self.user_job_active = res.queued > 0;
+                let mut msg = format!("🔄 Đã gửi xử lý lại {} tờ khai", res.queued);
+                if !res.skipped.is_empty() {
+                    msg.push_str(&format!(" · bỏ qua {}", res.skipped.len()));
+                    for s in res.skipped.iter().take(10) {
+                        self.push_log(LogLevel::Warn, format!("⏭ Bỏ qua {}: {}", s.invoice_no, s.reason));
+                    }
+                }
+                self.push_log(LogLevel::Success, msg.clone());
+                self.flash(msg, Color32::from_rgb(90, 180, 110));
+                self.selected_user_delete.clear();
+                self.user_last_click_idx = None;
+                self.sync_user_state_once();
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Xử lý lại lỗi: {}", e));
+                self.flash(format!("Lỗi xử lý lại: {}", e), Color32::from_rgb(220, 90, 90));
             }
         }
     }
@@ -1735,11 +1783,11 @@ impl ToKhaiApp {
         // Patch 37.63.26: cho phép retry invoice Error (lỗi ECUS lần trước, có thể do
         // thiếu file xlsx đã fix ở phase 26). Pipeline sẽ reset status trong batch.
         let ids: Vec<i64> = self.filtered_rows().iter()
-            .filter(|r| matches!(r.status, InvoiceStatus::Ready | InvoiceStatus::Error)
+            .filter(|r| (r.status.is_ready_to_create() || r.status == InvoiceStatus::Error)
                 && self.selected_worker_force.contains(&r.id))
             .map(|r| r.id).collect();
         if ids.is_empty() {
-            self.flash("Không có invoice Ready/Error nào được chọn",
+            self.flash("Không có invoice Sẵn sàng/Lỗi nào được chọn",
                        Color32::from_rgb(220, 160, 70));
             return;
         }
@@ -2441,6 +2489,19 @@ impl ToKhaiApp {
                             self.sync_user_state_once();
                         }
                         _ => {}
+                    }
+                }
+                WorkerMsg::EcusWaveStarting { ids } => {
+                    // USER bấm tạo tờ khai → WORKER chạy wave ECUS (DownloadAndRunEcus trực tiếp).
+                    // Mở session để hiện popup tiến trình. Đánh dấu processed + ecus_running để
+                    // trigger_next_ecus_wave (khi PipelineFinished) KHÔNG chạy lại chính các ids này.
+                    if self.ui_role == UiRole::Worker && self.current_session.is_none() {
+                        self.worker.stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let mut sess = JobSession::new(ids.clone(), false);
+                        for id in &ids { sess.processed_ids.insert(*id); }
+                        sess.ecus_running = true;
+                        self.current_session = Some(sess);
+                        self.pending_batch_accum = None;
                     }
                 }
                 WorkerMsg::OcrStatusChanged { owner_id } => {

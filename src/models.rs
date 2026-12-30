@@ -143,7 +143,15 @@ impl InvoiceStatus {
         }
     }
     pub fn is_selectable(&self) -> bool {
-        matches!(self, Self::Uploaded | Self::Ready | Self::Done | Self::Error)
+        // AiDoneWaitOcr = AI xong (xlsx sẵn) → chọn được để tạo tờ khai, dù OCR chưa xong.
+        matches!(self, Self::Uploaded | Self::Ready | Self::Done | Self::Error
+            | Self::AiDoneWaitOcr)
+    }
+
+    /// Đủ điều kiện TẠO TỜ KHAI? = AI đã xong (xlsx sẵn). OCR (chỉ phục vụ highlight đối chiếu)
+    /// KHÔNG cần cho việc tạo tờ khai, nên "ai_done_cho_ocr" cũng tạo được.
+    pub fn is_ready_to_create(&self) -> bool {
+        matches!(self, Self::Ready | Self::AiDoneWaitOcr)
     }
     pub fn is_processing(&self) -> bool {
         matches!(self, Self::Queued | Self::AiProcessing | Self::EcusProcessing
@@ -517,6 +525,9 @@ pub enum WorkerMsg {
     /// OCR queue đổi trạng thái tổng hợp (AI+OCR) của 1 hồ sơ → USER/WORKER refetch để
     /// nhãn hồ sơ cập nhật live (chờ OCR → đã OCR → chờ tạo tờ khai).
     OcrStatusChanged { owner_id: i64 },
+    /// WORKER nhận lệnh tạo tờ khai từ USER (WS create_tokhai_request) và bắt đầu 1 wave ECUS
+    /// → app mở session để hiện popup "ĐANG TỰ ĐỘNG TẠO TỜ KHAI".
+    EcusWaveStarting { ids: Vec<i64> },
     /// Patch 37.63.7: Backend relay progress ECUS automation từ WORKER tới USER.
     /// USER tool (owner_id = mình) update bảng realtime (cột Chi tiết/Tiến độ).
     UserInvoiceProgress {

@@ -362,28 +362,47 @@ fn render_user_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         let sel_rows: Vec<&InvoiceRow> = frows.iter()
             .filter(|r| app.selected_user_delete.contains(&r.id)).collect();
         let n_sel = sel_rows.len();
-        let n_ready_sel = sel_rows.iter().filter(|r| r.status == InvoiceStatus::Ready).count();
-        // HANDOFF v5: nếu CHỌN TRÚNG invoice CHƯA xử lý xong (không phải Ready) → disable.
-        // Chỉ bật khi có chọn VÀ TẤT CẢ đều Ready.
-        let all_ready = n_sel > 0 && n_ready_sel == n_sel;
+        // Tạo tờ khai chỉ cần xlsx (AI) → "Chờ tạo tờ khai" (Ready) VÀ "chờ OCR" (AiDoneWaitOcr)
+        // đều tạo được. OCR chỉ phục vụ highlight đối chiếu, không cần để chạy ECUS.
+        let n_creatable = sel_rows.iter().filter(|r| r.status.is_ready_to_create()).count();
+        let n_err_sel = sel_rows.iter().filter(|r| r.status == InvoiceStatus::Error).count();
+        let all_creatable = n_sel > 0 && n_creatable == n_sel;
+        let all_error = n_sel > 0 && n_err_sel == n_sel;
         let job_active = app.user_job_active
             || frows.iter().any(|r| r.status == InvoiceStatus::EcusProcessing);
-        ui.add_enabled_ui(all_ready, |ui| {
+        ui.add_enabled_ui(all_creatable, |ui| {
             let r = ui.add(egui::Button::new(
                     RichText::new(format!("✅ Tạo tờ khai ({})", n_sel))
                         .size(13.0).color(Color32::WHITE).strong())
-                .fill(if all_ready { Color32::from_rgb(60, 170, 90) }
+                .fill(if all_creatable { Color32::from_rgb(60, 170, 90) }
                       else { Color32::from_rgb(100, 100, 110) })
                 .rounding(4.0)
                 .min_size(egui::vec2(140.0_f32, BTN_HEIGHT)));
             if n_sel == 0 {
-                r.on_disabled_hover_text("Tick chọn invoice đã xử lý xong data (Chờ tạo tờ khai)");
-            } else if !all_ready {
+                r.on_disabled_hover_text("Tick chọn invoice đã trích xuất xong (có xlsx)");
+            } else if !all_creatable {
                 r.on_disabled_hover_text(
-                    "Có invoice CHƯA xử lý xong data trong lựa chọn — bỏ chọn chúng rồi thử lại");
+                    "Trong lựa chọn có invoice chưa trích xuất xong hoặc đang LỖI — lỗi thì dùng nút 'Xử lý lại'");
             } else if r.on_hover_text(
-                "Gửi invoice đã xử lý xong cho worker (có thể thêm khi đang chạy)").clicked() {
+                "Gửi invoice đã trích xuất xong cho worker (có thể thêm khi đang chạy)").clicked() {
                 app.action_user_create_tokhai();
+            }
+        });
+
+        // Nút "Xử lý lại" cho invoice đang LỖI: reset error→ready + gửi lại worker.
+        ui.add_enabled_ui(all_error, |ui| {
+            let r = ui.add(egui::Button::new(
+                    RichText::new(format!("🔄 Xử lý lại ({})", n_err_sel))
+                        .size(13.0).color(Color32::WHITE).strong())
+                .fill(if all_error { Color32::from_rgb(210, 140, 50) }
+                      else { Color32::from_rgb(100, 100, 110) })
+                .rounding(4.0)
+                .min_size(egui::vec2(120.0_f32, BTN_HEIGHT)));
+            if !all_error {
+                r.on_disabled_hover_text("Chọn các invoice đang LỖI để xử lý lại");
+            } else if r.on_hover_text(
+                "Reset lỗi → chạy lại ECUS cho các invoice đã chọn").clicked() {
+                app.action_user_reprocess_errors();
             }
         });
         if job_active {

@@ -915,6 +915,20 @@ impl ApiClient {
         Ok(api.data.unwrap_or_default())
     }
 
+    /// Xử lý lại invoice LỖI: backend reset error→ready rồi queue cho worker (dùng chung
+    /// response với create_tokhai).
+    pub fn reprocess_tokhai(&self, invoice_ids: &[i64]) -> Result<CreateTokhaiResult> {
+        let url = format!("{}/api/user/reprocess_tokhai", self.base_url);
+        let body = serde_json::json!({ "invoice_ids": invoice_ids });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<CreateTokhaiResult> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or_default())
+    }
+
     /// USER bấm "Ngưng": POST /api/user/stop_tokhai {invoice_nos}. Trả về số tờ rollback.
     pub fn stop_tokhai(&self, invoice_nos: &[String]) -> Result<i64> {
         let url = format!("{}/api/user/stop_tokhai", self.base_url);

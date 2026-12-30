@@ -413,6 +413,8 @@ fn run_loop(
                             let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
                                 message: format!("📥 Nhận lệnh tạo tờ khai: {} invoice → tải file + chạy ECUS",
                                     local_ids.len()) });
+                            // Mở session để app hiện popup "ĐANG TỰ ĐỘNG TẠO TỜ KHAI".
+                            let _ = msg_tx.send(WorkerMsg::EcusWaveStarting { ids: local_ids.clone() });
                             let _ = cmd_tx_ws.send(WorkerCmd::DownloadAndRunEcus(local_ids));
                         }
                     }
