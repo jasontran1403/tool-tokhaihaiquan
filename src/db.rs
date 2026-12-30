@@ -148,6 +148,15 @@ impl Db {
         Ok(())
     }
 
+    /// Chỉ cập nhật xlsx_path (HANG NHAP/XUAT.xlsx tải từ server) — không đụng field khác.
+    pub fn set_xlsx_path(&self, id: i64, xlsx_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE invoices SET xlsx_path = ?1 WHERE id = ?2",
+            params![xlsx_path, id],
+        )?;
+        Ok(())
+    }
+
     /// Patch 37.63.23: trả về IDs của các invoice có folder_path = "backend://..." —
     /// tức là mới sync từ backend, chưa download file về.
     pub fn invoices_needing_download(&self) -> Result<Vec<(i64, String)>> {

@@ -1632,6 +1632,67 @@ fn handle_ecus_stage(
 /// Patch 37.63.23: tải file từ backend về temp local cho các invoice. Trả về list ID
 /// đã download thành công (hoặc đã có file sẵn từ trước). Dùng chung bởi handlers
 /// `DownloadFiles` (auto prefetch) và `DownloadAndRunEcus` (user bấm Tạo tờ khai).
+/// Folder RIÊNG cho mỗi invoice trên máy WORKER (bền, không phải temp) — nơi gom file cần để
+/// chạy ECUS và cũng là nơi export tờ khai ra sau này.
+/// `%LOCALAPPDATA%/tokhai_tool/invoices/<invoice_no>/`
+fn invoice_work_dir(invoice_no: &str) -> Option<std::path::PathBuf> {
+    let dir = dirs::data_local_dir()?
+        .join("tokhai_tool").join("invoices").join(invoice_no);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Đảm bảo invoice đã có HANG NHAP/XUAT.xlsx (server build khi "Trích xuất data"):
+/// nếu xlsx_path local đã trỏ tới file có thật thì thôi; nếu chưa → TẢI từ server về
+/// folder riêng của invoice rồi set xlsx_path. Trả Some(path) nếu sẵn sàng.
+fn ensure_invoice_xlsx(
+    db: &Db, api: &ApiClient, inv: &Invoice, msg_tx: &Sender<WorkerMsg>,
+) -> Option<String> {
+    // 1) đã có xlsx local hợp lệ → dùng luôn
+    if let Some(x) = inv.xlsx_path.as_ref().filter(|s| !s.is_empty()) {
+        if std::path::Path::new(x).is_file() { return Some(x.clone()); }
+    }
+    // 2) folder riêng cho invoice
+    let base = match invoice_work_dir(&inv.invoice_no) {
+        Some(d) => d,
+        None => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("⚠ Không tạo được folder riêng cho invoice {}", inv.invoice_no) });
+            return None;
+        }
+    };
+    // 3) tải xlsx server build
+    match api.worker_download_xlsx(&inv.invoice_no) {
+        Ok(Some((name, bytes))) => {
+            let dst = base.join(&name);
+            if let Err(e) = std::fs::write(&dst, &bytes) {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                    message: format!("❌ Ghi {} fail: {}", name, e) });
+                return None;
+            }
+            let dst_str = dst.to_string_lossy().to_string();
+            if let Err(e) = db.set_xlsx_path(inv.id, &dst_str) {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                    message: format!("⚠ Set xlsx_path {} fail: {}", inv.invoice_no, e) });
+            }
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                message: format!("📥 Đã tải {} → folder riêng invoice {}", name, inv.invoice_no) });
+            Some(dst_str)
+        }
+        Ok(None) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("⚠ Server chưa có xlsx cho {} (invoice chưa 'Trích xuất data'?)",
+                    inv.invoice_no) });
+            None
+        }
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                message: format!("⚠ Tải xlsx {} fail: {}", inv.invoice_no, e) });
+            None
+        }
+    }
+}
+
 fn do_download_files(
     db: &Db,
     api: &ApiClient,
@@ -1707,6 +1768,11 @@ fn do_download_files(
                     }
                 }
             }
+            // Đảm bảo có HANG NHAP/XUAT.xlsx (server build khi trích xuất) + folder riêng cho
+            // invoice. Folder local của user KHÔNG có xlsx này → phải tải từ server.
+            // Đọc lại inv để lấy xlsx_path mới nhất (re-scan ở trên có thể vừa set).
+            let fresh = db.get_invoice(*id).ok().flatten();
+            ensure_invoice_xlsx(db, api, fresh.as_ref().unwrap_or(&inv), msg_tx);
             ok_ids.push(*id);
             continue;
         }
@@ -1720,15 +1786,15 @@ fn do_download_files(
                 continue;
             }
         };
-        let temp_root = std::env::temp_dir()
-            .join("tokhai_tool")
-            .join("ecus_dl")
-            .join(&inv.invoice_no);
-        if let Err(e) = std::fs::create_dir_all(&temp_root) {
-            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
-                message: format!("❌ Tạo folder {} fail: {}", temp_root.display(), e) });
-            continue;
-        }
+        // Folder RIÊNG, BỀN cho mỗi invoice (không dùng temp) — chứa file tải về + export tờ khai sau.
+        let temp_root = match invoice_work_dir(&inv.invoice_no) {
+            Some(d) => d,
+            None => {
+                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                    message: format!("❌ Tạo folder riêng cho invoice {} fail", inv.invoice_no) });
+                continue;
+            }
+        };
         let mut main_file: Option<std::path::PathBuf> = None;
         let mut xlsx_file: Option<std::path::PathBuf> = None;
         let mut pdf_file: Option<std::path::PathBuf> = None;
@@ -1811,6 +1877,9 @@ fn do_download_files(
         let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
             message: format!("✓ Tải {} file invoice {} → {}",
                 meta.files.len(), inv.invoice_no, folder_str) });
+        // Chốt chắc có xlsx (nếu list file server lúc này chưa kèm XLSX thì tải bù).
+        let fresh = db.get_invoice(*id).ok().flatten();
+        ensure_invoice_xlsx(db, api, fresh.as_ref().unwrap_or(&inv), msg_tx);
         ok_ids.push(*id);
     }
     ok_ids

@@ -680,6 +680,20 @@ impl ApiClient {
         Ok(bytes.to_vec())
     }
 
+    /// Tải file HANG NHAP/XUAT.xlsx mà server build khi "Trích xuất data".
+    /// Trả (tên file, bytes). None nếu server chưa có xlsx (invoice chưa qua trích xuất).
+    pub fn worker_download_xlsx(&self, invoice_no: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let meta = self.worker_list_invoice_files(invoice_no)?;
+        // Ưu tiên role XLSX; fallback bất kỳ file .xlsx (tên thường chứa "HANG").
+        let f = meta.files.iter()
+            .find(|f| f.role.eq_ignore_ascii_case("XLSX"))
+            .or_else(|| meta.files.iter()
+                .find(|f| f.name.to_ascii_lowercase().ends_with(".xlsx")));
+        let Some(f) = f else { return Ok(None); };
+        let bytes = self.worker_download_file(invoice_no, f.index)?;
+        Ok(Some((f.name.clone(), bytes)))
+    }
+
     /// Patch 37.63.19: USER fetch AI data JSON của 1 invoice. Click badge folder (khi
     /// AI xong) → mở modal hiển thị dữ liệu trích xuất.
     pub fn get_my_invoice_ai_data(&self, invoice_no: &str) -> Result<serde_json::Value> {
