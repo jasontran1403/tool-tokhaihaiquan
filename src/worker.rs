@@ -323,12 +323,12 @@ fn run_loop(
                     if is_user && mine {
                         let no = ev.invoice_no.clone().unwrap_or_default();
                         let flow = ev.flow.clone().unwrap_or_default();
-                        let fname = ev.file_name.clone().filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| if crate::config::flow_folder(&flow) == "XUAT" {
-                                "ToKhaiHQ7X_.xlsx".to_string()
-                            } else {
-                                "ToKhaiHQ7N_.xlsx".to_string()
-                            });
+                        // Phase #19: server trả bản PDF (đã convert) → lưu .pdf về Desktop.
+                        let fname = if crate::config::flow_folder(&flow) == "XUAT" {
+                            "ToKhaiHQ7X_.pdf".to_string()
+                        } else {
+                            "ToKhaiHQ7N_.pdf".to_string()
+                        };
                         let token = token_handle_ws.read().unwrap().clone();
                         let msg_tx2 = msg_tx.clone();
                         if !no.is_empty() {

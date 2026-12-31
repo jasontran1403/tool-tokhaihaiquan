@@ -922,7 +922,18 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Phase #14: USER tải file tờ khai (.xlsx) của invoice mình về (bytes).
+    /// Phase #19: số trang PDF của tờ khai nháp (backend convert .xls/.xlsx → PDF rồi đếm).
+    pub fn user_tokhai_pages(&self, invoice_no: &str) -> Result<i32> {
+        let url = format!("{}/api/user/reconcile/{}/tokhai-pages", self.base_url, invoice_no);
+        let resp = self.with_auth(self.http.get(&url).timeout(UPLOAD_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<i32> = resp.json().map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        Ok(api.data.unwrap_or(0))
+    }
+
+    /// Phase #14/#19: USER tải file tờ khai (PDF) của invoice mình về (bytes).
     pub fn user_download_tokhai(&self, invoice_no: &str) -> Result<Vec<u8>> {
         let url = format!("{}/api/user/invoice/{}/tokhai", self.base_url, invoice_no);
         let resp = self.with_auth(self.http.get(&url).timeout(UPLOAD_TIMEOUT))

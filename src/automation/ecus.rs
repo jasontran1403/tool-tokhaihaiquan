@@ -1116,10 +1116,14 @@ impl EcusDriver {
         // (nút "Cấu hình file Tờ khai"). Fallback DEFAULT nếu chưa đặt.
         let export_dir_str = crate::config::tokhai_export_dir();
         let export_dir = Path::new(&export_dir_str);
-        // Prefix file export theo flow.
-        let prefix = match flow {
-            FlowType::Import => "ToKhaiHQ7N_",
-            FlowType::Export => "ToKhaiHQ7X_",
+        // Prefix + ĐUÔI file cần lấy theo flow:
+        //  - NHẬP (IDA): In TK ra 2 file ToKhaiHQ7N_ → lấy .xlsx (bản xác nhận nội dung),
+        //    bỏ .xls (97-2003 = kết quả phân luồng).
+        //  - XUẤT (EDA): In TK ra DUY NHẤT 1 file ToKhaiHQ7X_.xls (97-2003 = bản xác nhận
+        //    nội dung tờ khai xuất) → lấy chính .xls đó.
+        let (prefix, want_ext) = match flow {
+            FlowType::Import => ("ToKhaiHQ7N_", ".xlsx"),
+            FlowType::Export => ("ToKhaiHQ7X_", ".xls"),
         };
 
         // dest folder = folder của invoice (parent của HANG NHAP/XUAT.xlsx).
@@ -1157,11 +1161,11 @@ impl EcusDriver {
         }
 
         // ECUS có thể hiện popup "Chọn mẫu in"/xác nhận trước khi export → handle OK/Yes.
-        let _ = dialog::handle_all_popups(&self.uia, 3_000);
+        let _ = dialog::handle_all_popups(&self.uia, 1_500);
 
-        // ── 2. Chờ 10s cho Excel mở file ──
-        ui_log_info("[InTK] Chờ 10s cho cửa sổ Excel/LibreOffice mở file export...");
-        let _ = self.sleep_interruptible(10_000);
+        // ── 2. Chờ ~5s cho Excel/LibreOffice mở file (quan sát thực tế ~4s là đã hiện).
+        ui_log_info("[InTK] Chờ 5s cho cửa sổ Excel/LibreOffice mở file export...");
+        let _ = self.sleep_interruptible(5_000);
 
         // ── 3. Đóng TẤT CẢ cửa sổ Excel/WPS/LibreOffice (title chứa "ToKhaiHQ7") ──
         // In TK ra 2 file (.xls phân luồng + .xlsx bản xác nhận) → có thể mở 2 cửa sổ.
@@ -1185,14 +1189,13 @@ impl EcusDriver {
         // Chờ thêm 1s cho OS nhả file lock sau khi viewer đóng.
         thread::sleep(Duration::from_millis(1000));
 
-        // ── 4. Tìm file .xlsx (Microsoft Excel Worksheet = "Bản xác nhận nội dung tờ khai").
-        // KHÔNG lấy file .xls (Excel 97-2003 = thông báo kết quả phân luồng).
-        let src = match find_tokhai_xlsx(export_dir, prefix) {
+        // ── 4. Tìm file đúng đuôi theo flow (NHẬP: .xlsx / XUẤT: .xls).
+        let src = match find_tokhai_file(export_dir, prefix, want_ext) {
             Some(p) => p,
             None => {
                 ui_log(LogLevel::Warn, format!(
-                    "[InTK] Không tìm thấy file '{}*.xlsx' trong {}", prefix, export_dir_str));
-                // Vẫn dọn temp phòng còn file .xls rác.
+                    "[InTK] Không tìm thấy file '{}*{}' trong {}", prefix, want_ext, export_dir_str));
+                // Vẫn dọn temp phòng còn file rác.
                 let _ = delete_tokhai_temp_files(export_dir, prefix);
                 return None;
             }
@@ -4511,12 +4514,14 @@ fn close_window_by_hwnd(hwnd: isize) {
     }
 }
 
-/// Phase #11/#12: Tìm file export ToKhaiHQ7N_/X_ đuôi **.xlsx** (Microsoft Excel Worksheet
-/// = "Bản xác nhận nội dung tờ khai" — bản cần đối chiếu) MỚI NHẤT trong dir.
-/// CHỈ match .xlsx, BỎ QUA .xls (Excel 97-2003 = thông báo kết quả phân luồng).
-fn find_tokhai_xlsx(dir: &Path, prefix: &str) -> Option<std::path::PathBuf> {
+/// Phase #11/#12/#18: Tìm file export ToKhaiHQ7N_/X_ đúng ĐUÔI cần (`want_ext`) MỚI NHẤT.
+///  - NHẬP: want_ext = ".xlsx" (bản xác nhận nội dung; bỏ .xls phân luồng).
+///  - XUẤT: want_ext = ".xls"  (In TK xuất chỉ ra 1 file .xls 97-2003 = bản xác nhận).
+/// Lưu ý: ends_with(".xls") KHÔNG khớp ".xlsx" (4 ký tự cuối là "xlsx"), nên tách đúng.
+fn find_tokhai_file(dir: &Path, prefix: &str, want_ext: &str) -> Option<std::path::PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     let prefix_lc = prefix.to_lowercase();
+    let want_lc = want_ext.to_lowercase();
     let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
     for ent in rd.flatten() {
         let p = ent.path();
@@ -4526,8 +4531,7 @@ fn find_tokhai_xlsx(dir: &Path, prefix: &str) -> Option<std::path::PathBuf> {
             None => continue,
         };
         if !name_lc.starts_with(&prefix_lc) { continue; }
-        // CHỈ .xlsx (không .xls). ends_with(".xlsx") đã loại .xls.
-        if !name_lc.ends_with(".xlsx") { continue; }
+        if !name_lc.ends_with(&want_lc) { continue; }
         let mtime = ent.metadata().and_then(|m| m.modified()).ok()
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         match &best {

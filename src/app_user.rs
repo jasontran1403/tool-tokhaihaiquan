@@ -901,44 +901,6 @@ fn recon_field_card(ui: &mut egui::Ui, f: &crate::models::RField, selected: bool
     resp
 }
 
-/// Phase #15: vẽ bảng file .xlsx tờ khai nháp (pane trái modal Đối chiếu nháp).
-/// Mỗi dòng/ô = String đã parse bằng calamine. Cuộn ngang cho bảng rộng, ô dài cắt + hover full.
-fn draw_xlsx_grid(ui: &mut egui::Ui, grid: &[Vec<String>], text: Color32, muted: Color32) {
-    if grid.is_empty() {
-        ui.add_space(20.0);
-        ui.colored_label(muted, "File tờ khai rỗng.");
-        return;
-    }
-    ui.add_space(2.0);
-    ui.label(RichText::new(format!("Bản xác nhận nội dung tờ khai (.xlsx) — {} dòng", grid.len()))
-        .size(13.5).strong().color(Color32::from_rgb(55, 65, 85)));
-    ui.add_space(6.0);
-    let ncol = grid.iter().map(|r| r.len()).max().unwrap_or(0);
-    egui::ScrollArea::horizontal().id_source("recon_xlsx_h").auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Grid::new("recon_xlsx_grid").striped(true)
-                .spacing(egui::vec2(10.0_f32, 3.0_f32))
-                .show(ui, |ui| {
-                    for row in grid {
-                        for c in 0..ncol {
-                            let cell = row.get(c).map(|s| s.as_str()).unwrap_or("");
-                            let nchar = cell.chars().count();
-                            let short: String = if nchar > 40 {
-                                format!("{}…", cell.chars().take(40).collect::<String>())
-                            } else {
-                                cell.to_string()
-                            };
-                            let resp = ui.add(egui::Label::new(RichText::new(short)
-                                .monospace().size(11.5)
-                                .color(if cell.is_empty() { muted } else { text })));
-                            if nchar > 40 { resp.on_hover_text(cell); }
-                        }
-                        ui.end_row();
-                    }
-                });
-        });
-}
-
 fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     if app.reconcile_state.is_none() { return; }
     let mut st = app.reconcile_state.take().unwrap();
@@ -1050,20 +1012,51 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                     }
                     left_sa.show(ui, |ui| {
                         ui.add_space(2.0);
-                        // Phase #15: draft_mode → render bảng file .xlsx tờ khai nháp.
+                        // Phase #19: draft_mode → render PDF tờ khai nháp (doc "TOKHAI"),
+                        // backend convert .xls/.xlsx → PDF rồi render ảnh từng trang.
                         if st.draft_mode {
-                            if let Some(err) = &st.xlsx_err {
+                            if let Some(err) = &st.tokhai_err {
                                 ui.add_space(20.0);
                                 ui.colored_label(Color32::from_rgb(200, 70, 70),
-                                    format!("❌ Lỗi đọc file tờ khai: {}", err));
-                            } else if let Some(grid) = &st.xlsx_grid {
-                                draw_xlsx_grid(ui, grid, light_text, light_muted);
+                                    format!("❌ Lỗi tải tờ khai: {}", err));
+                            } else if let Some(n) = st.tokhai_pages {
+                                if n <= 0 {
+                                    ui.add_space(20.0);
+                                    ui.colored_label(light_muted, "Tờ khai rỗng (0 trang).");
+                                } else {
+                                    ui.label(RichText::new(format!(
+                                        "Bản xác nhận nội dung tờ khai (PDF) — {} trang", n))
+                                        .size(13.5).strong().color(Color32::from_rgb(55, 65, 85)));
+                                    ui.add_space(6.0);
+                                    let pane_w = (ui.available_width() - 6.0).max(120.0);
+                                    for p in 0..n {
+                                        let key = ("TOKHAI".to_string(), p);
+                                        match st.page_tex.get(&key).cloned() {
+                                            Some(tex) => {
+                                                let nat = tex.size_vec2();
+                                                let scale = pane_w / nat.x.max(1.0);
+                                                let size = egui::vec2(nat.x * scale, nat.y * scale);
+                                                ui.add(egui::Image::new(
+                                                    egui::load::SizedTexture::new(tex.id(), size)));
+                                                ui.add_space(8.0);
+                                            }
+                                            None => {
+                                                if want_page.is_none() { want_page = Some(key); }
+                                                ui.add_space(14.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(RichText::new(format!(
+                                                        "Đang tải trang {}…", p + 1)).color(light_muted));
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 ui.add_space(40.0);
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(RichText::new("Đang tải file tờ khai…")
-                                        .color(light_muted));
+                                    ui.label(RichText::new("Đang tải tờ khai…").color(light_muted));
                                 });
                             }
                             return;
