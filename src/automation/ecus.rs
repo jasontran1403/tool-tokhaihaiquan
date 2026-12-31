@@ -56,6 +56,10 @@ pub struct EcusResult {
     pub saved_ok: bool,
     /// Patch 37.62: STT tờ khai (đọc từ edit cạnh label "STT:" sau Click Ghi thành công).
     pub so_to_khai: Option<String>,
+    /// Phase #11: Đường dẫn file tờ khai (ToKhaiHQ7N_/X_.xls(x)) đã "In TK" + CẮT
+    /// về folder của invoice. None nếu In TK fail hoặc không tìm thấy file export.
+    /// Worker sẽ dùng path này để đẩy ngược file lên server sau khi xong job.
+    pub tokhai_file: Option<String>,
 }
 
 pub struct EcusDriver {
@@ -731,6 +735,9 @@ impl EcusDriver {
         ui_log_info("[IDA] Bỏ qua read STT (IDA không hiển thị STT sau Ghi — tiết kiệm ~12s/invoice)");
         let so_to_khai: Option<String> = None;
 
+        // Phase #11: In TK + CẮT file export về folder invoice, TRƯỚC khi TK Mới.
+        let tokhai_file = self.print_and_collect_tokhai(form, xlsx_path, FlowType::Import);
+
         progress("Hoàn tất — thực hiện hành động cuối", 99.0);
         let _ = self.execute_final_action(form, final_action, FlowType::Import);
 
@@ -738,6 +745,7 @@ impl EcusDriver {
             popups_handled: popups,
             saved_ok: true,
             so_to_khai,
+            tokhai_file,
         })
     }
 
@@ -1062,6 +1070,9 @@ impl EcusDriver {
             t_popup.elapsed().as_millis(), true,
             &format!("handled={}", popups.len()));
 
+        // Phase #11: In TK + CẮT file export về folder invoice, TRƯỚC scroll+STT+TK Mới.
+        let tokhai_file = self.print_and_collect_tokhai(form, Some(xlsx_path), FlowType::Export);
+
         // Patch 37.62: Đọc STT sau Click Ghi thành công, TRƯỚC final_action.
         self.scroll_form_to_top(form);
         thread::sleep(Duration::from_millis(300));
@@ -1078,7 +1089,136 @@ impl EcusDriver {
             popups_handled: popups,
             saved_ok: true,
             so_to_khai,
+            tokhai_file,
         })
+    }
+
+    /// Phase #11: Sau khi Ghi + OK popup, TRƯỚC khi bấm "TK Mới":
+    ///   1. Click "In TK" → ECUS export file Excel vào Tempts + auto-mở bằng
+    ///      app liên kết (.xls/.xlsx → LibreOffice/WPS/Excel).
+    ///   2. Chờ 10s cho cửa sổ Excel mở lên.
+    ///   3. Đóng cửa sổ Excel/WPS/LibreOffice (WM_CLOSE qua HWND title "ToKhaiHQ7").
+    ///   4. Tìm file ToKhaiHQ7N_.xls(x) (NK) / ToKhaiHQ7X_.xls(x) (XK) trong Tempts.
+    ///   5. CẮT (move) file về folder invoice (= parent của xlsx_path). BẮT BUỘC move
+    ///      (không copy) vì tên file KHÔNG đổi → TK kế sẽ ghi đè lên file cũ.
+    /// Trả về path đích nếu OK, None nếu bất kỳ bước nào fail. Mọi fail đều NON-FATAL:
+    /// log warn + return None, KHÔNG chặn luồng TK Mới.
+    fn print_and_collect_tokhai(
+        &self,
+        form: &Locator,
+        xlsx_path: Option<&Path>,
+        flow: FlowType,
+    ) -> Option<String> {
+        use crate::models::{ui_log, ui_log_info, LogLevel};
+        use std::path::PathBuf;
+
+        // Thư mục export tạm của ECUS5 (cố định theo cài đặt máy worker).
+        const ECUS_TEMPTS: &str = r"C:\Users\haing\Desktop\ECUSDATA\Tempts";
+        // Prefix file export theo flow.
+        let prefix = match flow {
+            FlowType::Import => "ToKhaiHQ7N_",
+            FlowType::Export => "ToKhaiHQ7X_",
+        };
+
+        // dest folder = folder của invoice (parent của HANG NHAP/XUAT.xlsx).
+        let dest_dir: PathBuf = match xlsx_path.and_then(|p| p.parent()) {
+            Some(d) => d.to_path_buf(),
+            None => {
+                ui_log(LogLevel::Warn,
+                    "[InTK] Không xác định được folder invoice (xlsx_path=None) → bỏ qua In TK");
+                return None;
+            }
+        };
+
+        // ── 1. Click "In TK" ──
+        ui_log_info("[InTK] Click nút 'In TK'");
+        let clicked = match form.find_button_by_name("In TK") {
+            Ok(btn) => {
+                if let Ok(r) = btn.get_bounding_rectangle() {
+                    let cx = (r.get_left() + r.get_right()) / 2;
+                    let cy = (r.get_top() + r.get_bottom()) / 2;
+                    mouse_click_abs(cx, cy);
+                    true
+                } else {
+                    Locator::invoke(&btn).is_ok()
+                }
+            }
+            Err(_) => {
+                // Fallback: AccessKey Alt+I.
+                ui_log(LogLevel::Warn, "[InTK] Không tìm nút 'In TK' bằng name → fallback Alt+I");
+                send_alt_combo(VK_I).is_ok()
+            }
+        };
+        if !clicked {
+            ui_log(LogLevel::Warn, "[InTK] Click 'In TK' fail → bỏ qua, vẫn tiếp tục TK Mới");
+            return None;
+        }
+
+        // ECUS có thể hiện popup "Chọn mẫu in"/xác nhận trước khi export → handle OK/Yes.
+        let _ = dialog::handle_all_popups(&self.uia, 3_000);
+
+        // ── 2. Chờ 10s cho Excel mở file ──
+        ui_log_info("[InTK] Chờ 10s cho cửa sổ Excel/LibreOffice mở file export...");
+        let _ = self.sleep_interruptible(10_000);
+
+        // ── 3. Đóng cửa sổ Excel/WPS/LibreOffice (title chứa "ToKhaiHQ7") ──
+        match find_window_title_contains("ToKhaiHQ7") {
+            Some(hwnd) => {
+                ui_log_info(format!("[InTK] Đóng cửa sổ Excel (hwnd={:#x})", hwnd));
+                close_window_by_hwnd(hwnd);
+                thread::sleep(Duration::from_millis(1500));
+                // Nếu còn mở (viewer chậm / popup "Save?"), thử đóng lần 2.
+                if let Some(h2) = find_window_title_contains("ToKhaiHQ7") {
+                    close_window_by_hwnd(h2);
+                    thread::sleep(Duration::from_millis(800));
+                }
+            }
+            None => {
+                ui_log(LogLevel::Warn,
+                    "[InTK] Không tìm cửa sổ Excel 'ToKhaiHQ7' (có thể chưa mở hoặc đã đóng)");
+            }
+        }
+
+        // ── 4. Tìm file export trong Tempts ──
+        let src = match find_tokhai_export_file(Path::new(ECUS_TEMPTS), prefix) {
+            Some(p) => p,
+            None => {
+                ui_log(LogLevel::Warn, format!(
+                    "[InTK] Không tìm thấy file '{}*.xls(x)' trong {}", prefix, ECUS_TEMPTS));
+                return None;
+            }
+        };
+        let file_name = src.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{}.xlsx", prefix));
+
+        // ── 5. CẮT (move) file về folder invoice ──
+        let dest = dest_dir.join(&file_name);
+        match std::fs::rename(&src, &dest) {
+            Ok(_) => {
+                ui_log(LogLevel::Success, format!(
+                    "[InTK] Đã CẮT file tờ khai → {}", dest.display()));
+                Some(dest.to_string_lossy().to_string())
+            }
+            Err(e) => {
+                // rename fail (vd khác ổ đĩa) → copy rồi xóa nguồn.
+                ui_log(LogLevel::Warn, format!(
+                    "[InTK] fs::rename fail ({}) → fallback copy+remove", e));
+                match std::fs::copy(&src, &dest) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&src);
+                        ui_log(LogLevel::Success, format!(
+                            "[InTK] Đã copy+xóa nguồn → {}", dest.display()));
+                        Some(dest.to_string_lossy().to_string())
+                    }
+                    Err(e2) => {
+                        ui_log(LogLevel::Warn, format!(
+                            "[InTK] copy file tờ khai fail: {} → bỏ qua", e2));
+                        None
+                    }
+                }
+            }
+        }
     }
 
     /// Patch 37.18: Thực thi hành động cuối cùng sau khi tạo tờ khai xong.
@@ -4005,6 +4145,7 @@ const VK_RETURN: u16 = 0x0D;
 const VK_F2: u16 = 0x71;
 const VK_F6: u16 = 0x75;
 const VK_E: u16 = 0x45; // Patch 37.49: Alt+E = AccessKey nút "Chọn file EXCEL..." (v268)
+const VK_I: u16 = 0x49; // Phase #11: Alt+I = AccessKey nút "In TK" (fallback khi find by name fail)
 const VK_ESCAPE: u16 = 0x1B;
 const VK_MENU: u16 = 0x12;
 const VK_T: u16 = 0x54;
@@ -4301,6 +4442,97 @@ fn find_ecus5_main_hwnd() -> Option<isize> {
     unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
     let val = FOUND.load(Ordering::SeqCst);
     if val != 0 { Some(val) } else { None }
+}
+
+/// Phase #11: Tìm HWND top-level window có title CHỨA `needle` (case-insensitive).
+/// Dùng để tìm cửa sổ Excel/WPS/LibreOffice đang mở file "ToKhaiHQ7...".
+fn find_window_title_contains(needle: &str) -> Option<isize> {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE, FALSE, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, SendMessageTimeoutW,
+        WM_GETTEXT, WM_GETTEXTLENGTH, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    };
+
+    thread_local! {
+        static NEEDLE: RefCell<String> = RefCell::new(String::new());
+    }
+    static FOUND: AtomicIsize = AtomicIsize::new(0);
+    FOUND.store(0, Ordering::SeqCst);
+    NEEDLE.with(|n| *n.borrow_mut() = needle.to_lowercase());
+
+    unsafe extern "system" fn cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut len_result: usize = 0;
+        let len_ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 150,
+                Some(&mut len_result as *mut usize),
+            )
+        };
+        if len_ok.0 == 0 || len_result == 0 { return TRUE; }
+        let cap = (len_result + 1).min(512);
+        let mut buf = vec![0u16; cap];
+        let mut read_result: usize = 0;
+        let read_ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd, WM_GETTEXT, WPARAM(cap), LPARAM(buf.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 150,
+                Some(&mut read_result as *mut usize),
+            )
+        };
+        if read_ok.0 == 0 { return TRUE; }
+        let n = read_result.min(cap);
+        let title = String::from_utf16_lossy(&buf[..n]).to_lowercase();
+        let hit = NEEDLE.with(|nd| {
+            let nd = nd.borrow();
+            !nd.is_empty() && title.contains(nd.as_str())
+        });
+        if hit {
+            FOUND.store(hwnd.0, Ordering::SeqCst);
+            return FALSE;
+        }
+        TRUE
+    }
+
+    unsafe { let _ = EnumWindows(Some(cb), LPARAM(0)); }
+    let val = FOUND.load(Ordering::SeqCst);
+    if val != 0 { Some(val) } else { None }
+}
+
+/// Phase #11: Gửi WM_CLOSE tới window (non-blocking — như bấm nút X top-right).
+fn close_window_by_hwnd(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        let _ = PostMessageW(HWND(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Phase #11: Tìm file export ToKhaiHQ7N_/X_ (đuôi .xls hoặc .xlsx) MỚI NHẤT trong dir.
+/// Match prefix + đuôi case-insensitive; chọn file có mtime lớn nhất (file vừa export).
+fn find_tokhai_export_file(dir: &Path, prefix: &str) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let prefix_lc = prefix.to_lowercase();
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() { continue; }
+        let name_lc = match p.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_lowercase(),
+            None => continue,
+        };
+        if !name_lc.starts_with(&prefix_lc) { continue; }
+        if !(name_lc.ends_with(".xls") || name_lc.ends_with(".xlsx")) { continue; }
+        let mtime = ent.metadata().and_then(|m| m.modified()).ok()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        match &best {
+            Some((bt, _)) if *bt >= mtime => {}
+            _ => best = Some((mtime, p.clone())),
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Patch 37.9: Force 1 HWND lên foreground.
