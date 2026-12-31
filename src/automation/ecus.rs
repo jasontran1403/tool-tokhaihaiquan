@@ -9,7 +9,6 @@
 //!   - Giữ fix F6 click grid
 //!   - Giữ scroll xuống bottom cho Vận chuyển section
 //!   - Bỏ structural lookup (đôi khi trả wrong element)
-//! test test
 
 #![cfg(windows)]
 
@@ -730,17 +729,18 @@ impl EcusDriver {
         // Phase #11: In TK + CẮT file tờ khai về folder invoice, TRƯỚC khi TK Mới.
         let tokhai_file = self.print_and_collect_tokhai(form, xlsx_path, FlowType::Import);
 
-        // Phase #27/#28: đọc STT tờ khai NK sau In TK. QUAN TRỌNG: snapshot UIA được cache
-        // lúc ĐIỀN form (STT còn rỗng) → read qua edits_with_rects trả element/giá trị CŨ.
-        // Phải invalidate_cache để quét LẠI element refs + giá trị hiện tại (ô STT lúc này
-        // đã có số, l=796..891 cạnh label "STT:"). Retry vài nhịp phòng cấp số trễ.
-        form.invalidate_cache();
-        let so_to_khai = self.read_so_to_khai_retry(form, 6, 500);
+        // Phase #27/#28: đọc STT tờ khai NK sau In TK. NGUYÊN NHÂN export đọc được còn import
+        // không: export CUỘN FORM LÊN ĐẦU trước khi đọc (scroll_form_to_top), vì ô STT nằm ở
+        // TRÊN CÙNG form — sau khi điền + In TK form đang cuộn xuống → ô STT bị khuất → không
+        // đọc được. Làm Y HỆT export: cuộn lên đầu + chờ rồi mới đọc.
+        self.scroll_form_to_top(form);
+        let _ = self.sleep_interruptible(300);
+        let so_to_khai = self.read_so_to_khai(form);
         if let Some(ref s) = so_to_khai {
             ui_log(LogLevel::Success, format!("[import] STT tờ khai = {}", s));
         } else {
             use crate::models::ui_log_info;
-            ui_log_info("[import] Chưa đọc được STT tờ khai NK sau In TK (đã invalidate + retry)");
+            ui_log_info("[import] Chưa đọc được STT tờ khai NK sau In TK (đã scroll lên đầu)");
         }
 
         progress("Hoàn tất — thực hiện hành động cuối", 99.0);
@@ -1757,22 +1757,6 @@ impl EcusDriver {
             __t.elapsed().as_millis(), __r.is_some(),
             match &__r { Some(s) => format!("stt={}", s), None => "not_found".to_string() }.as_str());
         __r
-    }
-
-    /// Phase #28: đọc STT có retry. Dùng cho IMPORT — invalidate 1 lần (ở caller) rồi đọc
-    /// lại vài nhịp vì giá trị có thể cập nhật hơi trễ sau In TK. Element refs đã tươi nên
-    /// get_value đọc giá trị HIỆN TẠI mỗi lần; chỉ invalidate thêm ở nhịp giữa cho chắc.
-    fn read_so_to_khai_retry(&self, form: &Locator, tries: u32, gap_ms: u64) -> Option<String> {
-        for i in 0..tries {
-            if i > 0 {
-                let _ = self.sleep_interruptible(gap_ms);
-                if i % 2 == 0 { form.invalidate_cache(); }
-            }
-            if let Some(s) = self.read_so_to_khai_impl(form) {
-                return Some(s);
-            }
-        }
-        None
     }
 
     fn read_so_to_khai_impl(&self, form: &Locator) -> Option<String> {
