@@ -98,6 +98,9 @@ pub struct UserInvoiceRow {
     // HANDOFF v5 (M4): invoice đang bị khóa (đã bấm Tạo tờ khai, trong queue/đang chạy).
     #[serde(default)]
     pub locked_for_processing: bool,
+    // Phase #22: kết quả đối chiếu tờ khai nháp (null | correct | incorrect).
+    #[serde(default)]
+    pub tokhai_reconcile_status: Option<String>,
     // Patch 37.63.7: field runtime (không từ backend, update bởi WS)
     #[serde(default)]
     pub current_step: Option<String>,
@@ -732,6 +735,30 @@ impl ApiClient {
             .map_err(|e| anyhow!("JSON: {}", e))?;
         if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
         api.data.ok_or_else(|| anyhow!("Reconcile model rỗng"))
+    }
+
+    /// Phase #22: model đối chiếu TỜ KHAI NHÁP (có thêm vị trí field trên file tờ khai + status).
+    pub fn get_reconcile_draft(&self, invoice_no: &str) -> Result<crate::models::ReconcileModel> {
+        let url = format!("{}/api/user/reconcile/{}/draft", self.base_url, urlencoding(invoice_no));
+        let resp = self.with_auth(self.http.get(&url).timeout(Duration::from_secs(120)))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        let api: GenericApiResponse<crate::models::ReconcileModel> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        api.data.ok_or_else(|| anyhow!("Reconcile model rỗng"))
+    }
+
+    /// Phase #22: lưu kết quả đối chiếu tờ khai nháp (status: "correct"|"incorrect"|None).
+    pub fn mark_tokhai_reconcile(&self, invoice_no: &str, status: Option<&str>) -> Result<()> {
+        let url = format!("{}/api/user/reconcile/{}/mark", self.base_url, urlencoding(invoice_no));
+        let body = serde_json::json!({ "status": status });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() { return Err(anyhow!("Backend HTTP {}", resp.status())); }
+        Ok(())
     }
 
     /// HANDOFF v5: tải ảnh PNG 1 trang chứng từ (DPI chuẩn) để preview + overlay bbox.

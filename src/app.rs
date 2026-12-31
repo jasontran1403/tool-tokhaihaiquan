@@ -251,10 +251,6 @@ pub struct ReconcileDialog {
     pub draft_mode: bool,
     /// Phase #15: flow ("IMPORT"/"EXPORT").
     pub draft_flow: String,
-    /// Phase #19: số trang PDF của tờ khai nháp (backend convert). None = đang tải.
-    pub tokhai_pages: Option<i32>,
-    /// Phase #19: lỗi khi lấy số trang tờ khai (nếu có).
-    pub tokhai_err: Option<String>,
 }
 
 /// Highlight bbox đang hiển thị bên phải.
@@ -271,8 +267,6 @@ pub struct ReconcileHi {
 pub enum ReconcileMsg {
     Model(std::result::Result<crate::models::ReconcileModel, String>),
     Page { doc: String, page: i32, bytes: std::result::Result<Vec<u8>, String> },
-    /// Phase #19: số trang PDF tờ khai nháp (draft_mode) — backend convert .xls/.xlsx → PDF.
-    TokhaiPages(std::result::Result<i32, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1124,7 +1118,6 @@ impl ToKhaiApp {
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
             reset_scroll: true,
             draft_mode: false, draft_flow: String::new(),
-            tokhai_pages: None, tokhai_err: None,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());
@@ -1155,34 +1148,46 @@ impl ToKhaiApp {
             pending: std::collections::HashSet::new(),
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
             reset_scroll: true,
-            draft_mode: true, draft_flow: flow_s.clone(),
-            tokhai_pages: None, tokhai_err: None,
+            draft_mode: true, draft_flow: flow_s,
         });
-        let _ = flow_s; // flow không còn cần để tải (backend tự convert theo invoice).
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());
         self.reconcile_rx = Some(rx);
-        // Thread 1: model (PDF nguồn cho pane phải).
-        let inv1 = invoice_no.to_string();
-        let auth1 = auth.clone();
-        let tx1 = tx.clone();
+        // 1 thread: model /draft (docs nguồn pane phải + field có tokhai_bbox + meta tờ khai).
+        let inv = invoice_no.to_string();
         std::thread::spawn(move || {
             let r = (|| -> std::result::Result<crate::models::ReconcileModel, String> {
                 let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
-                api.set_token(Some(auth1.token.clone()));
-                api.get_reconcile(&inv1).map_err(|e| e.to_string())
+                api.set_token(Some(auth.token.clone()));
+                api.get_reconcile_draft(&inv).map_err(|e| e.to_string())
             })();
-            let _ = tx1.send(ReconcileMsg::Model(r));
+            let _ = tx.send(ReconcileMsg::Model(r));
         });
-        // Thread 2: số trang PDF tờ khai nháp (pane trái render qua doc "TOKHAI").
-        let inv2 = invoice_no.to_string();
+    }
+
+    /// Phase #22: USER đánh dấu kết quả đối chiếu tờ khai nháp → lưu DB + cập nhật UI.
+    pub fn action_mark_tokhai_reconcile(&mut self, invoice_no: &str, status: Option<&str>) {
+        let Some(auth) = self.auth.clone() else { return; };
+        // Cập nhật ngay model đang mở + row để UI phản hồi tức thì.
+        if let Some(dlg) = self.reconcile_state.as_mut() {
+            if let Some(m) = dlg.model.as_mut() {
+                m.tokhai_reconcile_status = status.map(|s| s.to_string());
+            }
+        }
+        for r in self.server_invoices.iter_mut() {
+            if r.invoice_no == invoice_no {
+                r.tokhai_reconcile_status = status.map(|s| s.to_string());
+            }
+        }
+        let inv = invoice_no.to_string();
+        let st = status.map(|s| s.to_string());
         std::thread::spawn(move || {
-            let api = match crate::api_client::ApiClient::new() {
-                Ok(a) => a, Err(e) => { let _ = tx.send(ReconcileMsg::TokhaiPages(Err(e.to_string()))); return; }
-            };
-            api.set_token(Some(auth.token.clone()));
-            let r = api.user_tokhai_pages(&inv2).map_err(|e| e.to_string());
-            let _ = tx.send(ReconcileMsg::TokhaiPages(r));
+            if let Ok(api) = crate::api_client::ApiClient::new() {
+                api.set_token(Some(auth.token));
+                if let Err(e) = api.mark_tokhai_reconcile(&inv, st.as_deref()) {
+                    tracing::warn!("mark_tokhai_reconcile fail: {}", e);
+                }
+            }
         });
     }
 
@@ -1241,20 +1246,7 @@ impl ToKhaiApp {
                         }
                     }
                 }
-                ReconcileMsg::TokhaiPages(r) => {
-                    match r {
-                        Ok(n) => dlg.tokhai_pages = Some(n),
-                        Err(e) => dlg.tokhai_err = Some(e),
-                    }
-                    ctx.request_repaint();
-                }
             }
-        }
-        // Phase #19: draft_mode cần CẢ model (pane phải PDF) lẫn số trang tờ khai (pane trái).
-        if dlg.draft_mode {
-            let model_ready = dlg.model.is_some() || dlg.error.is_some();
-            let tk_ready = dlg.tokhai_pages.is_some() || dlg.tokhai_err.is_some();
-            dlg.loading = !(model_ready && tk_ready);
         }
     }
 
@@ -2191,6 +2183,7 @@ impl ToKhaiApp {
                 has_ai_data: s.has_ai_data,
                 cross_warning: None,
                 so_to_khai: so_tk_from_field,  // Patch 37.63.32
+                tokhai_reconcile_status: s.tokhai_reconcile_status.clone(), // Phase #22
             }
         }).collect()
     }

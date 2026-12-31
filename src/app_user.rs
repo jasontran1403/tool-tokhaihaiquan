@@ -578,7 +578,7 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         .column(Column::initial(380.0_f32).at_least(220.0_f32)) // Folder
         .column(Column::exact(220.0_f32))                   // Trạng thái
         .column(Column::remainder().at_least(160.0_f32))    // Chi tiết (flex-fill)
-        .column(Column::exact(130.0_f32))                   // Đối chiếu
+        .column(Column::exact(156.0_f32))                   // Đối chiếu (Phase #22: +20% cho badge)
         .header(32.0_f32, |mut header| {
             header.col(|ui| {
                 let mut on = all_selected;
@@ -675,20 +675,27 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         // HANDOFF v5: nút này dành cho ĐỐI CHIẾU với TỜ KHAI NHÁP (.xlsx trên
                         // server) — Module 5, CHƯA triển khai. Đối chiếu data đã trích xuất thì
                         // click vào BADGE folder (xanh) ở cột Folder.
-                        // Phase #15: Đối chiếu tờ khai nháp — bên trái file ToKhaiHQ…(.xlsx),
-                        // bên phải chứng từ nguồn. Chỉ bật khi đã tạo xong (Done) → mới có file.
+                        // Phase #15/#22: Đối chiếu tờ khai nháp. Chỉ bật khi Done. Nếu đã đánh
+                        // dấu kết quả → hiện badge trạng thái (xanh=chính xác / cam=chưa); click
+                        // vẫn mở lại đối chiếu.
                         let draft_ok = row.status == InvoiceStatus::Done;
-                        let btn = egui::Button::new(RichText::new("🔍 Đối chiếu nháp")
-                            .size(12.5).color(if draft_ok {
-                                Color32::from_rgb(90, 140, 200)
-                            } else {
-                                Color32::from_rgb(140, 150, 165)
-                            }));
+                        let status = row.tokhai_reconcile_status.as_deref();
+                        let (label, txt_col, fill) = match status {
+                            Some("correct") => ("✓ Đối chiếu chính xác",
+                                Color32::WHITE, Some(Color32::from_rgb(60, 150, 90))),
+                            Some("incorrect") => ("⚠ Chưa chính xác",
+                                Color32::WHITE, Some(Color32::from_rgb(220, 140, 50))),
+                            _ => ("🔍 Đối chiếu nháp",
+                                if draft_ok { Color32::from_rgb(90, 140, 200) }
+                                else { Color32::from_rgb(140, 150, 165) }, None),
+                        };
+                        let mut btn = egui::Button::new(RichText::new(label).size(12.0).color(txt_col));
+                        if let Some(f) = fill { btn = btn.fill(f).rounding(4.0); }
                         let r = ui.add_enabled(draft_ok, btn);
                         if !draft_ok {
                             r.on_hover_text("Chỉ đối chiếu được sau khi WORKER tạo xong tờ khai (Done).");
                         } else if r.on_hover_text(
-                            "Đối chiếu tờ khai nháp: bên trái ToKhaiHQ…(.xlsx), bên phải chứng từ nguồn.")
+                            "Đối chiếu tờ khai nháp: bên trái tờ khai (PDF), bên phải chứng từ nguồn.")
                             .clicked()
                         {
                             app.open_reconcile_draft(row.id, &row.invoice_no, row.flow);
@@ -933,6 +940,9 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
     let mut want_page: Option<(String, i32)> = None;
     let mut close_clicked = false;
+    // Phase #22: hành động đánh dấu đối chiếu (Some(Some("correct"/"incorrect")) hoặc Some(None) = bỏ).
+    let mut mark_action: Option<Option<String>> = None;
+    let recon_inv_no = st.invoice_no.clone();
     let model_opt = st.model.clone();
 
     if st.cur_doc.is_none() {
@@ -1017,52 +1027,106 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                     }
                     left_sa.show(ui, |ui| {
                         ui.add_space(2.0);
-                        // Phase #19: draft_mode → render PDF tờ khai nháp (doc "TOKHAI"),
-                        // backend convert .xls/.xlsx → PDF rồi render ảnh từng trang.
+                        // Phase #19/#22: draft_mode → render PDF tờ khai nháp (doc "TOKHAI")
+                        // + overlay các field (highlight sẵn; hover → pan nguồn bên phải) + đánh dấu.
                         if st.draft_mode {
-                            if let Some(err) = &st.tokhai_err {
-                                ui.add_space(20.0);
-                                ui.colored_label(Color32::from_rgb(200, 70, 70),
-                                    format!("❌ Lỗi tải tờ khai: {}", err));
-                            } else if let Some(n) = st.tokhai_pages {
-                                if n <= 0 {
-                                    ui.add_space(20.0);
-                                    ui.colored_label(light_muted, "Tờ khai rỗng (0 trang).");
-                                } else {
-                                    ui.label(RichText::new(format!(
-                                        "Bản xác nhận nội dung tờ khai (PDF) — {} trang", n))
-                                        .size(13.5).strong().color(Color32::from_rgb(55, 65, 85)));
-                                    ui.add_space(6.0);
-                                    let pane_w = (ui.available_width() - 6.0).max(120.0);
-                                    for p in 0..n {
-                                        let key = ("TOKHAI".to_string(), p);
-                                        match st.page_tex.get(&key).cloned() {
-                                            Some(tex) => {
-                                                let nat = tex.size_vec2();
-                                                let scale = pane_w / nat.x.max(1.0);
-                                                let size = egui::vec2(nat.x * scale, nat.y * scale);
-                                                ui.add(egui::Image::new(
-                                                    egui::load::SizedTexture::new(tex.id(), size)));
-                                                ui.add_space(8.0);
-                                            }
-                                            None => {
-                                                if want_page.is_none() { want_page = Some(key); }
-                                                ui.add_space(14.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.spinner();
-                                                    ui.label(RichText::new(format!(
-                                                        "Đang tải trang {}…", p + 1)).color(light_muted));
-                                                });
+                            let n = model.tokhai_page_count;
+                            // ── Thanh đánh dấu kết quả đối chiếu ──
+                            let cur_status = model.tokhai_reconcile_status.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Kết quả:").size(12.5).color(light_muted));
+                                let is_c = cur_status.as_deref() == Some("correct");
+                                let is_w = cur_status.as_deref() == Some("incorrect");
+                                let bc = egui::Button::new(RichText::new("✓ Chính xác").size(12.0)
+                                    .color(if is_c { Color32::WHITE } else { Color32::from_rgb(70,150,90) }))
+                                    .fill(if is_c { Color32::from_rgb(60,150,90) } else { Color32::from_rgb(230,244,235) })
+                                    .rounding(4.0);
+                                if ui.add(bc).clicked() { mark_action = Some(Some("correct".to_string())); }
+                                let bw = egui::Button::new(RichText::new("✗ Chưa chính xác").size(12.0)
+                                    .color(if is_w { Color32::WHITE } else { Color32::from_rgb(200,120,40) }))
+                                    .fill(if is_w { Color32::from_rgb(220,140,50) } else { Color32::from_rgb(252,243,230) })
+                                    .rounding(4.0);
+                                if ui.add(bw).clicked() { mark_action = Some(Some("incorrect".to_string())); }
+                                if cur_status.is_some() {
+                                    if ui.add(egui::Button::new(RichText::new("Bỏ đánh dấu").size(11.5)
+                                        .color(light_muted)).frame(false)).clicked() {
+                                        mark_action = Some(None);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Di chuột vào field để xem nơi lấy dữ liệu bên phải.")
+                                .size(11.0).italics().color(light_muted));
+                            ui.add_space(6.0);
+                            if n <= 0 {
+                                ui.add_space(16.0);
+                                ui.colored_label(light_muted, "Chưa có file tờ khai hoặc không đọc được.");
+                                return;
+                            }
+                            let pane_w = (ui.available_width() - 6.0).max(120.0);
+                            for p in 0..n {
+                                let key = ("TOKHAI".to_string(), p);
+                                let Some(tex) = st.page_tex.get(&key).cloned() else {
+                                    if want_page.is_none() { want_page = Some(key); }
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(RichText::new(format!("Đang tải trang {}…", p + 1))
+                                            .color(light_muted));
+                                    });
+                                    continue;
+                                };
+                                let nat = tex.size_vec2();
+                                let scale = pane_w / nat.x.max(1.0);
+                                let size = egui::vec2(nat.x * scale, nat.y * scale);
+                                let img = ui.add(egui::Image::new(
+                                    egui::load::SizedTexture::new(tex.id(), size)));
+                                let rect = img.rect;
+                                // ── overlay field boxes trên trang p ──
+                                for sec in &model.sections {
+                                    for f in &sec.fields {
+                                        if f.tokhai_page != Some(p) { continue; }
+                                        let Some([bx, by, bw2, bh]) = f.tokhai_bbox else { continue; };
+                                        let br = egui::Rect::from_min_size(
+                                            egui::pos2(rect.left() + bx as f32 * scale,
+                                                       rect.top() + by as f32 * scale),
+                                            egui::vec2(bw2 as f32 * scale, bh as f32 * scale));
+                                        // Màu: xám nếu không định vị được nguồn; else theo score.
+                                        let col = if f.bbox.is_none() {
+                                            Color32::from_rgb(150, 150, 155)
+                                        } else {
+                                            recon_score_color(f.score.unwrap_or(100))
+                                        };
+                                        let id = ui.make_persistent_id(("tkbox", &f.key, p));
+                                        let resp = ui.interact(br, id, egui::Sense::hover());
+                                        let hovered = resp.hovered();
+                                        let a = if hovered { 70 } else { 26 };
+                                        ui.painter().rect(br, 2.0,
+                                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a),
+                                            egui::Stroke::new(if hovered { 2.2 } else { 1.2 }, col));
+                                        if hovered {
+                                            resp.on_hover_text(format!("{}: {}", f.label, f.value));
+                                            // Hover → chuyển pane phải tới nguồn + pan + highlight.
+                                            if let (Some(doc), Some(pg), Some(sbb)) =
+                                                (f.doc.clone(), f.page, f.bbox) {
+                                                let changed = st.cur_doc.as_deref() != Some(doc.as_str())
+                                                    || st.cur_page != pg
+                                                    || st.hi.as_ref().map(|h| h.bbox) != Some(sbb);
+                                                if changed {
+                                                    st.cur_doc = Some(doc.clone());
+                                                    st.cur_page = pg;
+                                                    st.hi = Some(crate::app::ReconcileHi {
+                                                        doc: doc.clone(), page: pg, bbox: sbb,
+                                                        started: std::time::Instant::now(),
+                                                        score: f.score.unwrap_or(100) });
+                                                    st.scroll_once = true;
+                                                    want_page = Some((doc, pg));
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            } else {
-                                ui.add_space(40.0);
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new("Đang tải tờ khai…").color(light_muted));
-                                });
+                                ui.add_space(8.0);
                             }
                             return;
                         }
@@ -1361,6 +1425,10 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
             app.ecus_batch_result_popup = Some(res);
             ctx.request_repaint();
         }
+    }
+    // Phase #22: lưu đánh dấu đối chiếu (sau khi reconcile_state đã được set lại ở nhánh open).
+    if let Some(st_opt) = mark_action {
+        app.action_mark_tokhai_reconcile(&recon_inv_no, st_opt.as_deref());
     }
 }
 

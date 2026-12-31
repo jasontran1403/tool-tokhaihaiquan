@@ -276,6 +276,7 @@ impl Db {
                 has_ai_data: ai_data.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
                 cross_warning: r.get(13)?,
                 so_to_khai: r.get(14)?, // Patch 37.62
+                tokhai_reconcile_status: None, // Phase #22: server-only (local SQLite không lưu)
             })
         })?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)

@@ -375,6 +375,8 @@ pub struct InvoiceRow {
     pub cross_warning: Option<String>,
     /// Patch 37.62: STT tờ khai (nếu đã tạo thành công).
     pub so_to_khai: Option<String>,
+    /// Phase #22: kết quả đối chiếu tờ khai nháp: None | "correct" | "incorrect".
+    pub tokhai_reconcile_status: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -676,6 +678,10 @@ pub struct ReconcileModel {
     #[serde(default)] pub docs: Vec<RDoc>,
     #[serde(default)] pub sections: Vec<RSection>,
     #[serde(default)] pub items: Vec<RItem>,
+    // Phase #22: meta file tờ khai nháp (chỉ có ở endpoint /draft).
+    #[serde(default)] pub tokhai_page_count: i32,
+    #[serde(default)] pub tokhai_page_sizes: Vec<[i32; 2]>,
+    #[serde(default)] pub tokhai_reconcile_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -745,6 +751,9 @@ pub struct RField {
     #[serde(default)] pub page: Option<i32>,
     #[serde(default)] pub bbox: Option<[i32; 4]>, // [x,y,w,h] px @150 DPI
     #[serde(default)] pub alts: Option<Vec<String>>,
+    // Phase #22: vị trí field này TRÊN file tờ khai nháp (pane trái). None = không định vị được.
+    #[serde(default)] pub tokhai_page: Option<i32>,
+    #[serde(default)] pub tokhai_bbox: Option<[i32; 4]>,
 }
 
 impl RField {
