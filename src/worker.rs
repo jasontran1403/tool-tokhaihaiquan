@@ -296,10 +296,69 @@ fn run_loop(
                     let owner_id = ev.owner_id.unwrap_or(0);
                     let ids = ev.invoice_ids.clone().unwrap_or_default();
                     let invoice_nos = ev.invoice_nos.clone().unwrap_or_default();
+                    // Phase #14: USER xóa folder tờ khai trên Desktop (xóa invoice / WORKER
+                    // reset đều broadcast invoice_deleted → dọn Desktop/NHAP|XUAT/<no>/).
+                    if !is_worker_ws.load(Ordering::SeqCst) {
+                        for no in &invoice_nos {
+                            if crate::config::delete_user_tokhai_dirs(no) > 0 {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Đã xóa folder tờ khai cho {}", no) });
+                            }
+                        }
+                    }
                     if !ids.is_empty() || !invoice_nos.is_empty() {
                         let _ = msg_tx.send(WorkerMsg::InvoiceDeleted {
                             owner_id, ids, invoice_nos,
                         });
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
+                // Phase #14: tokhai_ready — WORKER đã đẩy file tờ khai lên server. USER (chính
+                // chủ) fetch file về Desktop/<NHAP|XUAT>/<invoice_no>/.
+                if ev.event == "tokhai_ready" {
+                    let is_user = !is_worker_ws.load(Ordering::SeqCst);
+                    let mine = current_user_id.is_some() && ev.owner_id == current_user_id;
+                    if is_user && mine {
+                        let no = ev.invoice_no.clone().unwrap_or_default();
+                        let flow = ev.flow.clone().unwrap_or_default();
+                        let fname = ev.file_name.clone().filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| if crate::config::flow_folder(&flow) == "XUAT" {
+                                "ToKhaiHQ7X_.xlsx".to_string()
+                            } else {
+                                "ToKhaiHQ7N_.xlsx".to_string()
+                            });
+                        let token = token_handle_ws.read().unwrap().clone();
+                        let msg_tx2 = msg_tx.clone();
+                        if !no.is_empty() {
+                            thread::Builder::new().name("tokhai-fetch".into()).spawn(move || {
+                                let api = match ApiClient::new() { Ok(a) => a, Err(_) => return };
+                                api.set_token(token);
+                                match api.user_download_tokhai(&no) {
+                                    Ok(bytes) => {
+                                        if let Some(dir) =
+                                            crate::config::ensure_user_tokhai_dir(&flow, &no)
+                                        {
+                                            let dst = dir.join(&fname);
+                                            match std::fs::write(&dst, &bytes) {
+                                                Ok(_) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                                    level: LogLevel::Success,
+                                                    message: format!("📥 Đã nhận file tờ khai {} → {}",
+                                                        no, dst.display()) }); }
+                                                Err(e) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                                    level: LogLevel::Warn,
+                                                    message: format!("⚠ Ghi file tờ khai {} fail: {}",
+                                                        no, e) }); }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                        level: LogLevel::Warn,
+                                        message: format!("⚠ Tải file tờ khai {} fail: {}", no, e) }); }
+                                }
+                            }).ok();
+                        }
                     }
                     hub.deliver(ev);
                     continue;
@@ -1586,6 +1645,18 @@ fn handle_ecus_stage(
                                 message: format!("⚠ Backend mark-done {} fail: {} \
                                     (USER có thể vẫn thấy 'chờ tạo tờ khai')",
                                     inv.invoice_no, e) });
+                        }
+                    }
+                }
+                // Phase #14: đẩy file tờ khai (.xlsx) đã In TK lên server → server broadcast
+                // tokhai_ready cho USER (chính chủ) fetch về Desktop.
+                if let Some(ref tkf) = result.tokhai_file {
+                    if let Some(api) = api_ref {
+                        match api.worker_upload_tokhai(&inv.invoice_no, tkf) {
+                            Ok(_) => { let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                message: format!("📤 Đã đẩy file tờ khai {} lên server", inv.invoice_no) }); }
+                            Err(e) => { let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                                message: format!("⚠ Đẩy file tờ khai {} lên server fail: {}", inv.invoice_no, e) }); }
                         }
                     }
                 }

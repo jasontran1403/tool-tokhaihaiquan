@@ -98,6 +98,7 @@ pub fn render(app: &mut ToKhaiApp, ctx: &egui::Context) {
     render_delete_confirm_popup(app, ctx);
     // Patch 37.63.15: Popup lớn khi xóa bị chặn vì invoice đang xử lý
     render_processing_blocked_popup(app, ctx);
+    render_worker_not_configured_popup(app, ctx);
     // Patch 37.63.19: Dialog JSON AI data (click folder badge)
     render_ai_data_dialog(app, ctx);
     // HANDOFF v5 (M1): Modal Quản lý Master Data (nút 🗂)
@@ -175,6 +176,37 @@ fn render_ai_data_dialog(app: &mut ToKhaiApp, ctx: &egui::Context) {
 /// Patch 37.63.15: Popup lớn (modal center) hiện khi delete bị backend chặn vì invoice
 /// đang trong trạng thái processing (queued / ai_processing / ecus_processing).
 /// Liệt kê các invoice_no bị chặn, user bấm "Đã hiểu" để đóng + thử lại sau khi xong.
+/// Phase #13: Modal báo WORKER chưa cấu hình folder export tờ khai → không tạo được.
+fn render_worker_not_configured_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
+    if !app.worker_not_configured_popup { return; }
+    let mut dismiss = false;
+    egui::Window::new("⚠ WORKER chưa cấu hình folder tờ khai")
+        .collapsible(false).resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0_f32, 0.0_f32))
+        .default_width(520.0_f32)
+        .show(ctx, |ui| {
+            ui.add_space(6.0_f32);
+            ui.label(RichText::new(
+                "Không thể tạo tờ khai: máy WORKER chưa cấu hình folder export tờ khai của ECUS5."
+            ).size(14.0).strong().color(Color32::from_rgb(220, 150, 60)));
+            ui.add_space(10.0_f32);
+            ui.label(RichText::new(
+                "Trên máy WORKER, vào Dashboard → bấm nút \"📁 Cấu hình file Tờ khai\" \
+                 → chọn folder ECUS5 export tờ khai (vd C:\\ECUSDATA\\Tempts), rồi thử tạo lại."
+            ).color(Color32::from_rgb(140, 140, 150)).size(12.5));
+            ui.add_space(14.0_f32);
+            ui.horizontal(|ui| {
+                ui.add_space(ui.available_width() - 120.0_f32);
+                if ui.add(egui::Button::new(RichText::new("✓ Đã hiểu").size(13.5)
+                        .color(Color32::WHITE).strong())
+                    .fill(Color32::from_rgb(90, 120, 200)).rounding(4.0_f32))
+                    .clicked() { dismiss = true; }
+            });
+            ui.add_space(4.0_f32);
+        });
+    if dismiss { app.worker_not_configured_popup = false; }
+}
+
 fn render_processing_blocked_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
     let Some(nos) = app.processing_blocked_popup.clone() else { return; };
     if nos.is_empty() {

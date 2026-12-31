@@ -163,6 +163,10 @@ pub struct ToKhaiApp {
     /// Hiển thị modal lớn — user biết chờ xong rồi thử lại.
     pub processing_blocked_popup: Option<Vec<String>>,
 
+    // ─── Phase #13: POPUP khi USER bấm Tạo tờ khai mà WORKER chưa cấu hình folder ───
+    /// true → hiện modal "WORKER chưa cấu hình folder tờ khai".
+    pub worker_not_configured_popup: bool,
+
     // ─── Patch 37.63.15: WORKER periodic poll ───
     /// Instant lần cuối sync_worker_state_once chạy (dùng để poll mỗi 30s).
     pub last_worker_sync_at: Option<std::time::Instant>,
@@ -699,6 +703,7 @@ impl ToKhaiApp {
             pending_user_delete: None,
             pending_user_auto_upload: None,
             processing_blocked_popup: None,
+            worker_not_configured_popup: false,
             last_worker_sync_at: None,
             ai_data_dialog: None,
             ai_data_rx: None,
@@ -898,6 +903,28 @@ impl ToKhaiApp {
             self.ui_role = new_role;
             tracing::info!("UI role: {}", new_role.label_vi());
         }
+        // Phase #13: khi là WORKER, report trạng thái cấu hình folder tờ khai lên backend
+        // để USER pre-check được trước khi tạo tờ khai.
+        if is_worker {
+            self.spawn_report_worker_config();
+        }
+    }
+
+    /// Phase #13: gửi (ngầm) trạng thái cấu hình folder export tờ khai của WORKER lên backend.
+    pub fn spawn_report_worker_config(&self) {
+        let Some(auth) = self.auth.clone() else { return; };
+        std::thread::spawn(move || {
+            let cfg = crate::config::load_worker_config();
+            let configured = cfg.tokhai_export_dir.as_ref()
+                .map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let path = cfg.tokhai_export_dir.unwrap_or_default();
+            if let Ok(api) = crate::api_client::ApiClient::new() {
+                api.set_token(Some(auth.token));
+                if let Err(e) = api.worker_report_config(configured, &path) {
+                    tracing::warn!("worker_report_config fail: {}", e);
+                }
+            }
+        });
     }
 
     pub fn is_dark(&self) -> bool { self.is_dark }
@@ -1342,6 +1369,21 @@ impl ToKhaiApp {
             Err(e) => { self.push_log(LogLevel::Error, format!("ApiClient init fail: {}", e)); return; }
         };
         api.set_token(Some(auth.token));
+        // Phase #13: pre-check WORKER đã cấu hình folder export tờ khai chưa.
+        // Chưa cấu hình → popup, KHÔNG gửi tạo. Lỗi network khi check → cho qua
+        // (không chặn vì check lỗi), create sẽ tự báo lỗi nếu có.
+        match api.user_worker_config_status() {
+            Ok(false) => {
+                self.worker_not_configured_popup = true;
+                self.push_log(LogLevel::Warn,
+                    "⚠ WORKER chưa cấu hình folder tờ khai — không thể tạo");
+                return;
+            }
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!("check worker config status fail (bỏ qua, vẫn tạo): {}", e);
+            }
+        }
         match api.create_tokhai(&ids) {
             Ok(res) => {
                 self.user_job_active = res.queued > 0;
@@ -2759,6 +2801,11 @@ impl ToKhaiApp {
             ids.len(),
             self.rows_all.iter().filter(|r| r.status == InvoiceStatus::Uploaded).count() - ids.len()
         ));
+        // Phase #14: tạo sẵn folder tờ khai trên Desktop/<NHAP|XUAT>/<invoice_no>/ cho mỗi
+        // invoice mới upload (để sau chứa file tờ khai WORKER đẩy về).
+        for r in self.rows_all.iter().filter(|r| ids.contains(&r.id)) {
+            let _ = crate::config::ensure_user_tokhai_dir(r.flow.as_str(), &r.invoice_no);
+        }
         let _ = self.worker.cmd_tx.send(WorkerCmd::UploadOnly(ids));
     }
 

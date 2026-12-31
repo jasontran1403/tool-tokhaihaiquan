@@ -54,3 +54,45 @@ pub fn tokhai_export_dir() -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_TOKHAI_EXPORT_DIR.to_string())
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase #14: folder lưu file tờ khai ở máy USER — Desktop/<NHAP|XUAT>/<invoice_no>/.
+// Dùng dirs::desktop_dir() nên máy nào cũng trỏ đúng Desktop của user đó.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Map flow ("IMPORT"/"EXPORT" hoặc "NHAP"/"XUAT", bất kể hoa thường) → tên folder con.
+pub fn flow_folder(flow: &str) -> &'static str {
+    let f = flow.to_uppercase();
+    if f.contains("EXPORT") || f.contains("XUAT") || f.contains("XUẤT") {
+        "XUAT"
+    } else {
+        "NHAP"
+    }
+}
+
+/// Folder của 1 invoice ở USER: Desktop/<NHAP|XUAT>/<invoice_no>/ (chưa chắc tồn tại).
+pub fn user_tokhai_dir(flow: &str, invoice_no: &str) -> Option<std::path::PathBuf> {
+    Some(dirs::desktop_dir()?.join(flow_folder(flow)).join(invoice_no))
+}
+
+/// Tạo (nếu chưa có) folder invoice ở USER. Trả về path.
+pub fn ensure_user_tokhai_dir(flow: &str, invoice_no: &str) -> Option<std::path::PathBuf> {
+    let dir = user_tokhai_dir(flow, invoice_no)?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Xóa folder invoice ở CẢ NHAP lẫn XUAT (dùng khi xóa invoice / WORKER reset — không cần biết flow).
+/// Trả về số folder đã xóa.
+pub fn delete_user_tokhai_dirs(invoice_no: &str) -> usize {
+    let mut n = 0;
+    if let Some(desk) = dirs::desktop_dir() {
+        for sub in ["NHAP", "XUAT"] {
+            let dir = desk.join(sub).join(invoice_no);
+            if dir.is_dir() && std::fs::remove_dir_all(&dir).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}

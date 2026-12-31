@@ -903,6 +903,67 @@ impl ApiClient {
     // ═══════════ HANDOFF v5 (M4 — R-M4-4/R-M4-7): create / stop tờ khai ═══════════
 
     /// USER bấm "Tạo tờ khai": POST /api/user/create_tokhai {invoice_ids}.
+    /// Phase #14: WORKER đẩy file tờ khai (.xlsx) đã In TK lên server (multipart).
+    pub fn worker_upload_tokhai(&self, invoice_no: &str, file_path: &str) -> Result<()> {
+        let url = format!("{}/api/worker/invoice/{}/tokhai", self.base_url, invoice_no);
+        let bytes = std::fs::read(file_path)
+            .map_err(|e| anyhow!("Đọc file tờ khai '{}' fail: {}", file_path, e))?;
+        let fname = std::path::Path::new(file_path).file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ToKhaiHQ.xlsx".to_string());
+        let part = reqwest::blocking::multipart::Part::bytes(bytes).file_name(fname);
+        let form = reqwest::blocking::multipart::Form::new().part("file", part);
+        let resp = self.with_auth(self.http.post(&url).timeout(UPLOAD_TIMEOUT).multipart(form))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Upload tờ khai HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Phase #14: USER tải file tờ khai (.xlsx) của invoice mình về (bytes).
+    pub fn user_download_tokhai(&self, invoice_no: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/api/user/invoice/{}/tokhai", self.base_url, invoice_no);
+        let resp = self.with_auth(self.http.get(&url).timeout(UPLOAD_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Download tờ khai HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().map_err(|e| anyhow!("Đọc bytes fail: {}", e))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Phase #13: WORKER report trạng thái cấu hình folder export tờ khai lên backend
+    /// (lưu RAM global vì chỉ 1 account WORKER dùng chung). Gọi khi: xác định role WORKER
+    /// + khi user đổi folder bằng nút cấu hình. USER sẽ pre-check trước khi tạo tờ khai.
+    pub fn worker_report_config(&self, configured: bool, path: &str) -> Result<()> {
+        let url = format!("{}/api/worker/report-config", self.base_url);
+        let body = serde_json::json!({ "configured": configured, "path": path });
+        let resp = self.with_auth(self.http.post(&url).json(&body).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        Ok(())
+    }
+
+    /// Phase #13: USER hỏi backend xem WORKER đã cấu hình folder tờ khai chưa.
+    /// true = đã cấu hình → cho tạo tờ khai; false = chưa → USER báo popup.
+    pub fn user_worker_config_status(&self) -> Result<bool> {
+        let url = format!("{}/api/user/worker_config_status", self.base_url);
+        let resp = self.with_auth(self.http.get(&url).timeout(POLL_TIMEOUT))
+            .send().map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        let api: GenericApiResponse<serde_json::Value> = resp.json()
+            .map_err(|e| anyhow!("JSON: {}", e))?;
+        if !api.success { return Err(anyhow!("{}", api.message.unwrap_or_default())); }
+        let configured = api.data.as_ref()
+            .and_then(|d| d.get("configured"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(configured)
+    }
+
     pub fn create_tokhai(&self, invoice_ids: &[i64]) -> Result<CreateTokhaiResult> {
         let url = format!("{}/api/user/create_tokhai", self.base_url);
         let body = serde_json::json!({ "invoice_ids": invoice_ids });

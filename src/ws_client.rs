@@ -42,6 +42,9 @@ pub struct WsEvent {
     /// Patch 37.63.3: flow khi event = "new_upload"
     #[serde(default)]
     pub flow: Option<String>,
+    /// Phase #14: tên file tờ khai khi event = "tokhai_ready"
+    #[serde(default)]
+    pub file_name: Option<String>,
     /// Patch 37.63.3: folder_name khi event = "new_upload"
     #[serde(default)]
     pub folder_name: Option<String>,

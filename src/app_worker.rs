@@ -288,8 +288,12 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             {
                 let path = folder.to_string_lossy().to_string();
                 match crate::config::set_tokhai_export_dir(&path) {
-                    Ok(_) => crate::models::ui_log(LogLevel::Info,
-                        format!("✅ Đã đặt folder export tờ khai: {}", path)),
+                    Ok(_) => {
+                        crate::models::ui_log(LogLevel::Info,
+                            format!("✅ Đã đặt folder export tờ khai: {}", path));
+                        // Phase #13: báo ngay backend để USER pre-check thấy đã cấu hình.
+                        app.spawn_report_worker_config();
+                    }
                     Err(e) => crate::models::ui_log(LogLevel::Warn,
                         format!("⚠ Lưu cấu hình folder tờ khai fail: {}", e)),
                 }
