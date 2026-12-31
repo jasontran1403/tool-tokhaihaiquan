@@ -113,11 +113,13 @@ pub fn run(
 pub struct StubResult {
     pub so_to_khai: Option<String>,
     pub saved_ok: bool,
+    /// Phase #14: khớp shape với EcusResult (Windows) để worker.rs compile trên macOS/Linux.
+    pub tokhai_file: Option<String>,
 }
 
 #[cfg(not(windows))]
 impl Default for StubResult {
     fn default() -> Self {
-        Self { so_to_khai: None, saved_ok: false }
+        Self { so_to_khai: None, saved_ok: false, tokhai_file: None }
     }
 }
