@@ -754,6 +754,8 @@ pub struct RField {
     // Phase #22: vị trí field này TRÊN file tờ khai nháp (pane trái). None = không định vị được.
     #[serde(default)] pub tokhai_page: Option<i32>,
     #[serde(default)] pub tokhai_bbox: Option<[i32; 4]>,
+    // Phase #25: true → tô XANH (lệch, vd trọng lượng XK bị cắt bớt so với invoice).
+    #[serde(default)] pub tk_mismatch: Option<bool>,
 }
 
 impl RField {

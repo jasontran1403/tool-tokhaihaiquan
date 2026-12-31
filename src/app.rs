@@ -188,6 +188,8 @@ pub struct ToKhaiApp {
     /// Phase #20: kết quả JOB đến TRONG KHI USER đang mở modal Đối chiếu → hoãn, không
     /// hiển thị đè. Khi đóng Đối chiếu sẽ chuyển sang ecus_batch_result_popup để hiện.
     pub pending_ecus_result: Option<EcusBatchResult>,
+    /// Phase #24: xác nhận đánh dấu đối chiếu — (invoice_no, status). Some → hiện popup xác nhận.
+    pub tokhai_mark_confirm: Option<(String, Option<String>)>,
 
     // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
     /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
@@ -251,6 +253,20 @@ pub struct ReconcileDialog {
     pub draft_mode: bool,
     /// Phase #15: flow ("IMPORT"/"EXPORT").
     pub draft_flow: String,
+    /// Phase #24: cuộn tờ khai trái theo TRANG (mỗi nấc cuộn → 1 trang).
+    /// Trang đang nhắm tới (0-based). Offset mục tiêu/hiện tại để animate.
+    pub tk_page_idx: usize,
+    /// Đỉnh (content-space Y) của từng trang tờ khai, dựng lại mỗi frame khi render.
+    pub tk_page_tops: Vec<f32>,
+    /// Offset cuộn đang animate tới đỉnh trang tk_page_idx (None = không animate).
+    pub tk_target_off: Option<f32>,
+    /// Tích luỹ delta cuộn (không còn dùng cho ngưỡng — giữ để tương thích).
+    pub tk_scroll_accum: f32,
+    /// Offset cuộn đang hiển thị (để lerp mượt về tk_target_off).
+    pub tk_anim_off: f32,
+    /// Phase #25: đang trong 1 "cử chỉ cuộn" → đã snap 1 trang, giữ tới khi ngừng cuộn
+    /// (1 lần cuộn dài/ngắn bao nhiêu cũng chỉ qua đúng 1 trang).
+    pub tk_gesture_active: bool,
 }
 
 /// Highlight bbox đang hiển thị bên phải.
@@ -722,6 +738,7 @@ impl ToKhaiApp {
             session_viewport_pinned: false,
             ecus_batch_result_popup: None,
             pending_ecus_result: None,
+            tokhai_mark_confirm: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -1118,6 +1135,8 @@ impl ToKhaiApp {
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
             reset_scroll: true,
             draft_mode: false, draft_flow: String::new(),
+            tk_page_idx: 0, tk_page_tops: Vec::new(),
+            tk_target_off: None, tk_scroll_accum: 0.0, tk_anim_off: 0.0, tk_gesture_active: false,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());
@@ -1149,6 +1168,8 @@ impl ToKhaiApp {
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
             reset_scroll: true,
             draft_mode: true, draft_flow: flow_s,
+            tk_page_idx: 0, tk_page_tops: Vec::new(),
+            tk_target_off: None, tk_scroll_accum: 0.0, tk_anim_off: 0.0, tk_gesture_active: false,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());

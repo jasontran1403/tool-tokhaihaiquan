@@ -726,17 +726,18 @@ impl EcusDriver {
             t_popup.elapsed().as_millis(), true,
             &format!("handled={}", popups.len()));
 
-        // Patch 37.63.45: IDA KHÔNG hiển thị STT ngay sau Ghi (khác EDA).
-        // Theo log timing 06:44 → 06:53, 100% invoice IMPORT đều "✗ read_so_to_khai not_found"
-        // tốn trung bình 7s (find label + scan all_edits) + 5s scroll trước đó = 12s lãng phí
-        // cho mỗi tờ khai NK. STT NK chỉ hiện sau khi chọn "Khai trước..." ở menu pipeline sau.
-        // → Skip scroll + read ngay tại đây; để trống so_to_khai cho worker (worker cũng xử lý None).
-        use crate::models::ui_log_info;
-        ui_log_info("[IDA] Bỏ qua read STT (IDA không hiển thị STT sau Ghi — tiết kiệm ~12s/invoice)");
-        let so_to_khai: Option<String> = None;
-
-        // Phase #11: In TK + CẮT file export về folder invoice, TRƯỚC khi TK Mới.
+        // Phase #11: In TK + CẮT file tờ khai về folder invoice, TRƯỚC khi TK Mới.
         let tokhai_file = self.print_and_collect_tokhai(form, xlsx_path, FlowType::Import);
+
+        // Phase #27: IDA không cấp STT ngay sau Ghi, NHƯNG sau bước In TK thì tờ khai NK
+        // đã được cấp số → đọc STT TẠI ĐÂY (worker sẽ lưu DB + mark-done như export).
+        let so_to_khai = self.read_so_to_khai(form);
+        if let Some(ref s) = so_to_khai {
+            ui_log(LogLevel::Success, format!("[import] STT tờ khai = {}", s));
+        } else {
+            use crate::models::ui_log_info;
+            ui_log_info("[import] Chưa đọc được STT tờ khai NK sau In TK");
+        }
 
         progress("Hoàn tất — thực hiện hành động cuối", 99.0);
         let _ = self.execute_final_action(form, final_action, FlowType::Import);
