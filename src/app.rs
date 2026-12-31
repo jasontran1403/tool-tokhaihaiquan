@@ -185,6 +185,9 @@ pub struct ToKhaiApp {
     /// None = không hiển thị. Khi WS event "ecus_batch_done" đến → set = Some,
     /// REPLACE giá trị cũ (modal mới luôn hiện thay cho cái chưa đóng).
     pub ecus_batch_result_popup: Option<EcusBatchResult>,
+    /// Phase #20: kết quả JOB đến TRONG KHI USER đang mở modal Đối chiếu → hoãn, không
+    /// hiển thị đè. Khi đóng Đối chiếu sẽ chuyển sang ecus_batch_result_popup để hiện.
+    pub pending_ecus_result: Option<EcusBatchResult>,
 
     // ─── Patch 37.63.30: cờ yêu cầu focus cửa sổ tool sau ECUS xong ───
     /// True khi pipeline ECUS vừa xong → update() sẽ call ctx.send_viewport_cmd(Focus)
@@ -724,6 +727,7 @@ impl ToKhaiApp {
             scheduler_setup_dialog: None,
             session_viewport_pinned: false,
             ecus_batch_result_popup: None,
+            pending_ecus_result: None,
         };
         // Patch 37.63: parse role từ auth đã load (nếu có)
         app.refresh_ui_role_from_auth();
@@ -2562,14 +2566,20 @@ impl ToKhaiApp {
                     if is_me && self.ui_role == UiRole::User {
                         // HANDOFF v5 (M4): JOB xong → mở khóa tick lại.
                         self.user_job_active = false;
-                        // REPLACE popup cũ nếu còn — user yêu cầu modal mới luôn hiện thay cho cái cũ
-                        self.ecus_batch_result_popup = Some(EcusBatchResult {
+                        let res = EcusBatchResult {
                             success_count, failed_count,
                             first_error_invoice_no: first_error_invoice_no.clone(),
                             first_error_message: first_error_message.clone(),
                             total_ms,
                             received_at: std::time::Instant::now(),
-                        });
+                        };
+                        // Phase #20: nếu USER đang mở modal Đối chiếu → HOÃN (không đè lên);
+                        // sẽ hiện khi đóng Đối chiếu. Ngược lại hiện ngay.
+                        if self.reconcile_state.is_some() {
+                            self.pending_ecus_result = Some(res);
+                        } else {
+                            self.ecus_batch_result_popup = Some(res);
+                        }
                         self.push_log(LogLevel::Success, format!(
                             "🏁 WORKER đã hoàn tất batch: {} thành công, {} lỗi",
                             success_count, failed_count));
@@ -2715,8 +2725,7 @@ impl ToKhaiApp {
                                 body: Some(body),
                                 payload_json: live.batch_id
                                     .map(|b| format!("{{\"batch_id\":{}}}", b)),
-                                created_at: Some(chrono::Local::now()
-                                    .format("%Y-%m-%d %H:%M:%S").to_string()),
+                                created_at: Some(chrono::Utc::now().to_rfc3339()),
                                 read_at: None,
                             };
                             if let Some(list) = self.pending_notifications.as_mut() {
@@ -2740,8 +2749,7 @@ impl ToKhaiApp {
                         title: live.title.clone(),
                         body: Some(live.body.clone()),
                         payload_json: live.batch_id.map(|b| format!("{{\"batch_id\":{}}}", b)),
-                        created_at: Some(chrono::Local::now()
-                            .format("%Y-%m-%d %H:%M:%S").to_string()),
+                        created_at: Some(chrono::Utc::now().to_rfc3339()),
                         read_at: None,
                     };
                     if let Some(list) = self.pending_notifications.as_mut() {

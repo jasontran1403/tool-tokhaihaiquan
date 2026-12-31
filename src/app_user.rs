@@ -309,7 +309,12 @@ fn render_notification_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
                         };
                         ui.label(RichText::new(icon).size(20.0).color(color));
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&n.title).strong().size(14.0));
+                            // Bỏ icon trạng thái đứng đầu title (✅/⚠/❌/📋/🔔) vì đã có icon
+                            // riêng bên trái → tránh lặp 2 icon.
+                            let clean_title = n.title
+                                .trim_start_matches(['✅', '⚠', '❌', '📋', '🔔', ' '])
+                                .to_string();
+                            ui.label(RichText::new(clean_title).strong().size(14.0));
                             if let Some(body) = &n.body {
                                 ui.label(RichText::new(body).color(Color32::GRAY).size(12.5));
                             }
@@ -1351,6 +1356,11 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         if animating { ctx.request_repaint(); }
     } else {
         app.reconcile_state = None;
+        // Phase #20: đóng Đối chiếu → hiện kết quả JOB đã hoãn (nếu có).
+        if let Some(res) = app.pending_ecus_result.take() {
+            app.ecus_batch_result_popup = Some(res);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1602,11 +1612,14 @@ fn render_ecus_batch_result_popup(app: &mut ToKhaiApp, ctx: &egui::Context) {
 /// Backend lưu Instant → serialize thành "2026-12-24T23:46:33.172975Z" (UTC).
 /// USER muốn xem theo local VN.
 fn format_iso_to_vn(iso: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(iso) {
-        Ok(dt) => {
-            let vn = dt.with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap());
-            vn.format("%H:%M:%S %d/%m/%Y").to_string()
-        }
-        Err(_) => iso.to_string(), // fallback: giữ nguyên nếu parse fail
+    // 1) RFC3339 (UTC từ backend / Utc::now().to_rfc3339()) → đổi sang giờ VN (+7).
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
+        let vn = dt.with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).unwrap());
+        return vn.format("%H:%M:%S %d/%m/%Y").to_string();
     }
+    // 2) Naive "YYYY-MM-DD HH:MM:SS" (dữ liệu cũ/local) → coi như đã là giờ VN, chỉ đổi format.
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M:%S") {
+        return ndt.format("%H:%M:%S %d/%m/%Y").to_string();
+    }
+    iso.to_string() // fallback: giữ nguyên nếu không parse được
 }
