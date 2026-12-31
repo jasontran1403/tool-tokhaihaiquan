@@ -10,6 +10,7 @@ mod app_worker; // Patch 37.63: UI cho role WORKER
 mod auth;
 mod auth_screens;
 mod automation;
+mod config; // Phase #12: cấu hình cục bộ WORKER (folder export tờ khai)
 mod db;
 mod folder_scanner;
 mod hotkeys;

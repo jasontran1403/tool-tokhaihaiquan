@@ -272,6 +272,30 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
         export_menu.response.on_hover_text(
             "Gom Mã SP/Tên/ĐVT/Mã HS từ HANG NHẬP/XUẤT của tất cả invoice → file master ECUS5");
 
+        // Phase #12: Cấu hình folder export tờ khai của ECUS5 (In TK ghi ToKhaiHQ7N_/X_
+        // ra đây). Per-máy — user tự chọn vì mỗi máy WORKER cài ECUS ở path khác nhau.
+        let cur_dir = crate::config::tokhai_export_dir();
+        let cfg_btn = ui.add(egui::Button::new(
+                RichText::new("📁 Cấu hình file Tờ khai").size(11.5).strong())
+            .min_size(egui::vec2(0.0_f32, BTN_H_W - 4.0_f32))
+            .rounding(4.0_f32));
+        if cfg_btn.on_hover_text(format!(
+            "Chọn folder ECUS5 export tờ khai (In TK).\nĐang dùng: {}", cur_dir)).clicked()
+        {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("Chọn folder export tờ khai của ECUS5 (vd C:\\ECUSDATA\\Tempts)")
+                .pick_folder()
+            {
+                let path = folder.to_string_lossy().to_string();
+                match crate::config::set_tokhai_export_dir(&path) {
+                    Ok(_) => crate::models::ui_log(LogLevel::Info,
+                        format!("✅ Đã đặt folder export tờ khai: {}", path)),
+                    Err(e) => crate::models::ui_log(LogLevel::Warn,
+                        format!("⚠ Lưu cấu hình folder tờ khai fail: {}", e)),
+                }
+            }
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
                     .min_size(egui::vec2(100.0_f32, BTN_H_W))).clicked()

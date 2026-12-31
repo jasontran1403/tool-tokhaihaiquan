@@ -1112,8 +1112,10 @@ impl EcusDriver {
         use crate::models::{ui_log, ui_log_info, LogLevel};
         use std::path::PathBuf;
 
-        // Thư mục export tạm của ECUS5 (cố định theo cài đặt máy worker).
-        const ECUS_TEMPTS: &str = r"C:\Users\haing\Desktop\ECUSDATA\Tempts";
+        // Phase #12: Folder export tờ khai của ECUS5 — per-máy, user cấu hình ở WORKER
+        // (nút "Cấu hình file Tờ khai"). Fallback DEFAULT nếu chưa đặt.
+        let export_dir_str = crate::config::tokhai_export_dir();
+        let export_dir = Path::new(&export_dir_str);
         // Prefix file export theo flow.
         let prefix = match flow {
             FlowType::Import => "ToKhaiHQ7N_",
@@ -1161,30 +1163,37 @@ impl EcusDriver {
         ui_log_info("[InTK] Chờ 10s cho cửa sổ Excel/LibreOffice mở file export...");
         let _ = self.sleep_interruptible(10_000);
 
-        // ── 3. Đóng cửa sổ Excel/WPS/LibreOffice (title chứa "ToKhaiHQ7") ──
-        match find_window_title_contains("ToKhaiHQ7") {
-            Some(hwnd) => {
-                ui_log_info(format!("[InTK] Đóng cửa sổ Excel (hwnd={:#x})", hwnd));
-                close_window_by_hwnd(hwnd);
-                thread::sleep(Duration::from_millis(1500));
-                // Nếu còn mở (viewer chậm / popup "Save?"), thử đóng lần 2.
-                if let Some(h2) = find_window_title_contains("ToKhaiHQ7") {
-                    close_window_by_hwnd(h2);
-                    thread::sleep(Duration::from_millis(800));
+        // ── 3. Đóng TẤT CẢ cửa sổ Excel/WPS/LibreOffice (title chứa "ToKhaiHQ7") ──
+        // In TK ra 2 file (.xls phân luồng + .xlsx bản xác nhận) → có thể mở 2 cửa sổ.
+        // PHẢI đóng hết trước khi copy/xóa (viewer giữ lock file).
+        let mut closed = 0;
+        for _ in 0..6 {
+            match find_window_title_contains("ToKhaiHQ7") {
+                Some(hwnd) => {
+                    ui_log_info(format!("[InTK] Đóng cửa sổ Excel (hwnd={:#x})", hwnd));
+                    close_window_by_hwnd(hwnd);
+                    closed += 1;
+                    thread::sleep(Duration::from_millis(1200));
                 }
-            }
-            None => {
-                ui_log(LogLevel::Warn,
-                    "[InTK] Không tìm cửa sổ Excel 'ToKhaiHQ7' (có thể chưa mở hoặc đã đóng)");
+                None => break,
             }
         }
+        if closed == 0 {
+            ui_log(LogLevel::Warn,
+                "[InTK] Không tìm cửa sổ Excel 'ToKhaiHQ7' (có thể chưa mở hoặc đã đóng)");
+        }
+        // Chờ thêm 1s cho OS nhả file lock sau khi viewer đóng.
+        thread::sleep(Duration::from_millis(1000));
 
-        // ── 4. Tìm file export trong Tempts ──
-        let src = match find_tokhai_export_file(Path::new(ECUS_TEMPTS), prefix) {
+        // ── 4. Tìm file .xlsx (Microsoft Excel Worksheet = "Bản xác nhận nội dung tờ khai").
+        // KHÔNG lấy file .xls (Excel 97-2003 = thông báo kết quả phân luồng).
+        let src = match find_tokhai_xlsx(export_dir, prefix) {
             Some(p) => p,
             None => {
                 ui_log(LogLevel::Warn, format!(
-                    "[InTK] Không tìm thấy file '{}*.xls(x)' trong {}", prefix, ECUS_TEMPTS));
+                    "[InTK] Không tìm thấy file '{}*.xlsx' trong {}", prefix, export_dir_str));
+                // Vẫn dọn temp phòng còn file .xls rác.
+                let _ = delete_tokhai_temp_files(export_dir, prefix);
                 return None;
             }
         };
@@ -1192,33 +1201,25 @@ impl EcusDriver {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("{}.xlsx", prefix));
 
-        // ── 5. CẮT (move) file về folder invoice ──
+        // ── 5. COPY .xlsx về folder invoice, rồi XÓA CẢ 2 file (.xls + .xlsx) trong temp.
+        // Xóa cả 2 vì mỗi lần In TK đều ra file TÊN GIỐNG NHAU → tránh nhầm lần sau.
         let dest = dest_dir.join(&file_name);
-        match std::fs::rename(&src, &dest) {
+        let result = match std::fs::copy(&src, &dest) {
             Ok(_) => {
                 ui_log(LogLevel::Success, format!(
-                    "[InTK] Đã CẮT file tờ khai → {}", dest.display()));
+                    "[InTK] Đã lưu file tờ khai (.xlsx) → {}", dest.display()));
                 Some(dest.to_string_lossy().to_string())
             }
             Err(e) => {
-                // rename fail (vd khác ổ đĩa) → copy rồi xóa nguồn.
                 ui_log(LogLevel::Warn, format!(
-                    "[InTK] fs::rename fail ({}) → fallback copy+remove", e));
-                match std::fs::copy(&src, &dest) {
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(&src);
-                        ui_log(LogLevel::Success, format!(
-                            "[InTK] Đã copy+xóa nguồn → {}", dest.display()));
-                        Some(dest.to_string_lossy().to_string())
-                    }
-                    Err(e2) => {
-                        ui_log(LogLevel::Warn, format!(
-                            "[InTK] copy file tờ khai fail: {} → bỏ qua", e2));
-                        None
-                    }
-                }
+                    "[InTK] Copy file tờ khai fail: {} → bỏ qua", e));
+                None
             }
-        }
+        };
+        // Dọn temp: xóa mọi file prefix* (.xls + .xlsx) trong export_dir.
+        let n_del = delete_tokhai_temp_files(export_dir, prefix);
+        ui_log_info(format!("[InTK] Đã xóa {} file '{}*' trong temp", n_del, prefix));
+        result
     }
 
     /// Patch 37.18: Thực thi hành động cuối cùng sau khi tạo tờ khai xong.
@@ -4510,9 +4511,10 @@ fn close_window_by_hwnd(hwnd: isize) {
     }
 }
 
-/// Phase #11: Tìm file export ToKhaiHQ7N_/X_ (đuôi .xls hoặc .xlsx) MỚI NHẤT trong dir.
-/// Match prefix + đuôi case-insensitive; chọn file có mtime lớn nhất (file vừa export).
-fn find_tokhai_export_file(dir: &Path, prefix: &str) -> Option<std::path::PathBuf> {
+/// Phase #11/#12: Tìm file export ToKhaiHQ7N_/X_ đuôi **.xlsx** (Microsoft Excel Worksheet
+/// = "Bản xác nhận nội dung tờ khai" — bản cần đối chiếu) MỚI NHẤT trong dir.
+/// CHỈ match .xlsx, BỎ QUA .xls (Excel 97-2003 = thông báo kết quả phân luồng).
+fn find_tokhai_xlsx(dir: &Path, prefix: &str) -> Option<std::path::PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     let prefix_lc = prefix.to_lowercase();
     let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
@@ -4524,7 +4526,8 @@ fn find_tokhai_export_file(dir: &Path, prefix: &str) -> Option<std::path::PathBu
             None => continue,
         };
         if !name_lc.starts_with(&prefix_lc) { continue; }
-        if !(name_lc.ends_with(".xls") || name_lc.ends_with(".xlsx")) { continue; }
+        // CHỈ .xlsx (không .xls). ends_with(".xlsx") đã loại .xls.
+        if !name_lc.ends_with(".xlsx") { continue; }
         let mtime = ent.metadata().and_then(|m| m.modified()).ok()
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         match &best {
@@ -4533,6 +4536,27 @@ fn find_tokhai_export_file(dir: &Path, prefix: &str) -> Option<std::path::PathBu
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Phase #12: Xóa TẤT CẢ file prefix* (cả .xls lẫn .xlsx) trong temp sau khi đã lấy.
+/// Cần xóa vì mỗi lần In TK ra file TÊN GIỐNG NHAU → không xóa sẽ nhầm ở lần sau.
+/// Trả về số file đã xóa.
+fn delete_tokhai_temp_files(dir: &Path, prefix: &str) -> usize {
+    let prefix_lc = prefix.to_lowercase();
+    let rd = match std::fs::read_dir(dir) { Ok(r) => r, Err(_) => return 0 };
+    let mut n = 0;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() { continue; }
+        let name_lc = match p.file_name().and_then(|n| n.to_str()) {
+            Some(s) => s.to_lowercase(),
+            None => continue,
+        };
+        if !name_lc.starts_with(&prefix_lc) { continue; }
+        if !(name_lc.ends_with(".xls") || name_lc.ends_with(".xlsx")) { continue; }
+        if std::fs::remove_file(&p).is_ok() { n += 1; }
+    }
+    n
 }
 
 /// Patch 37.9: Force 1 HWND lên foreground.
