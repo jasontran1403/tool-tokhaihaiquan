@@ -243,6 +243,15 @@ pub struct ReconcileDialog {
     /// true → ép cột form bên trái cuộn về ĐẦU TRANG (áp dụng khi vừa mở modal; egui nhớ
     /// offset cũ theo id nên lần mở sau bị tụt xuống nếu không reset).
     pub reset_scroll: bool,
+    /// Phase #15: true → chế độ "Đối chiếu tờ khai nháp" — pane TRÁI render bảng .xlsx
+    /// (ToKhaiHQ...) thay vì form AI-data. Pane PHẢI vẫn là PDF nguồn.
+    pub draft_mode: bool,
+    /// Phase #15: flow ("IMPORT"/"EXPORT") để tìm file .xlsx trong Desktop/NHAP|XUAT/<no>/.
+    pub draft_flow: String,
+    /// Phase #15: bảng .xlsx đã parse (mỗi dòng = Vec ô dạng String). None = đang tải.
+    pub xlsx_grid: Option<Vec<Vec<String>>>,
+    /// Phase #15: lỗi khi tải/parse .xlsx (nếu có).
+    pub xlsx_err: Option<String>,
 }
 
 /// Highlight bbox đang hiển thị bên phải.
@@ -259,6 +268,67 @@ pub struct ReconcileHi {
 pub enum ReconcileMsg {
     Model(std::result::Result<crate::models::ReconcileModel, String>),
     Page { doc: String, page: i32, bytes: std::result::Result<Vec<u8>, String> },
+    /// Phase #15: bảng .xlsx tờ khai nháp đã parse (draft_mode).
+    Xlsx(std::result::Result<Vec<Vec<String>>, String>),
+}
+
+/// Phase #15: tải + parse file .xlsx tờ khai nháp của invoice → lưới String.
+/// Ưu tiên file local ở Desktop/<NHAP|XUAT>/<no>/; chưa có → tải từ server về rồi parse.
+fn load_tokhai_grid(token: &str, invoice_no: &str, flow: &str)
+    -> std::result::Result<Vec<Vec<String>>, String>
+{
+    let dir = crate::config::user_tokhai_dir(flow, invoice_no)
+        .ok_or_else(|| "Không xác định được thư mục Desktop".to_string())?;
+    let mut local = find_local_xlsx(&dir);
+    if local.is_none() {
+        // Chưa có local (vd USER offline lúc WORKER xong) → tải từ server.
+        let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
+        api.set_token(Some(token.to_string()));
+        let bytes = api.user_download_tokhai(invoice_no).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let fname = if crate::config::flow_folder(flow) == "XUAT" {
+            "ToKhaiHQ7X_.xlsx"
+        } else {
+            "ToKhaiHQ7N_.xlsx"
+        };
+        let dst = dir.join(fname);
+        std::fs::write(&dst, &bytes).map_err(|e| e.to_string())?;
+        local = Some(dst);
+    }
+    let path = local.ok_or_else(|| "Không tìm thấy file tờ khai (.xlsx)".to_string())?;
+    parse_xlsx_grid(&path)
+}
+
+fn find_local_xlsx(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                if n.to_lowercase().ends_with(".xlsx") { return Some(p); }
+            }
+        }
+    }
+    None
+}
+
+fn parse_xlsx_grid(path: &std::path::Path)
+    -> std::result::Result<Vec<Vec<String>>, String>
+{
+    use calamine::Reader;
+    let mut wb = calamine::open_workbook_auto(path)
+        .map_err(|e| format!("Mở xlsx fail: {}", e))?;
+    let range = wb.worksheet_range_at(0)
+        .ok_or_else(|| "File không có sheet nào".to_string())?
+        .map_err(|e| format!("Đọc sheet fail: {}", e))?;
+    let mut grid: Vec<Vec<String>> = Vec::new();
+    for row in range.rows() {
+        grid.push(row.iter().map(|c| c.to_string()).collect());
+    }
+    // Bỏ các dòng rỗng ở cuối cho gọn.
+    while grid.last().map(|r| r.iter().all(|c| c.trim().is_empty())).unwrap_or(false) {
+        grid.pop();
+    }
+    Ok(grid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1108,6 +1178,8 @@ impl ToKhaiApp {
             pending: std::collections::HashSet::new(),
             hi: None, scroll_once: false, zoom: 1.25, rot: 0,
             reset_scroll: true,
+            draft_mode: false, draft_flow: String::new(),
+            xlsx_grid: None, xlsx_err: None,
         });
         let (tx, rx) = std::sync::mpsc::channel();
         self.reconcile_tx = Some(tx.clone());
@@ -1120,6 +1192,47 @@ impl ToKhaiApp {
                 api.get_reconcile(&inv).map_err(|e| e.to_string())
             })();
             let _ = tx.send(ReconcileMsg::Model(r));
+        });
+    }
+
+    /// Phase #15: Đối chiếu TỜ KHAI NHÁP — pane trái = bảng .xlsx (ToKhaiHQ...), pane phải
+    /// = PDF nguồn (invoice [+ awb + tbhđ nếu NK]). Lấy PDF nguồn qua get_reconcile như cũ;
+    /// file .xlsx lấy từ Desktop/NHAP|XUAT/<no>/ (nếu chưa có thì tải từ server về).
+    pub fn open_reconcile_draft(&mut self, id: i64, invoice_no: &str, flow: crate::models::FlowType) {
+        let Some(auth) = self.auth.clone() else { return; };
+        let flow_s = flow.as_str().to_string();
+        self.reconcile_state = Some(ReconcileDialog {
+            invoice_id: id,
+            invoice_no: invoice_no.to_string(),
+            model: None, loading: true, error: None,
+            selected_key: None, cur_doc: None, cur_page: 0,
+            page_tex: std::collections::HashMap::new(),
+            pending: std::collections::HashSet::new(),
+            hi: None, scroll_once: false, zoom: 1.25, rot: 0,
+            reset_scroll: true,
+            draft_mode: true, draft_flow: flow_s.clone(),
+            xlsx_grid: None, xlsx_err: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.reconcile_tx = Some(tx.clone());
+        self.reconcile_rx = Some(rx);
+        // Thread 1: model (PDF nguồn cho pane phải).
+        let inv1 = invoice_no.to_string();
+        let auth1 = auth.clone();
+        let tx1 = tx.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> std::result::Result<crate::models::ReconcileModel, String> {
+                let api = crate::api_client::ApiClient::new().map_err(|e| e.to_string())?;
+                api.set_token(Some(auth1.token.clone()));
+                api.get_reconcile(&inv1).map_err(|e| e.to_string())
+            })();
+            let _ = tx1.send(ReconcileMsg::Model(r));
+        });
+        // Thread 2: file .xlsx tờ khai nháp (pane trái).
+        let inv2 = invoice_no.to_string();
+        std::thread::spawn(move || {
+            let r = load_tokhai_grid(&auth.token, &inv2, &flow_s);
+            let _ = tx.send(ReconcileMsg::Xlsx(r));
         });
     }
 
@@ -1178,7 +1291,20 @@ impl ToKhaiApp {
                         }
                     }
                 }
+                ReconcileMsg::Xlsx(r) => {
+                    match r {
+                        Ok(grid) => dlg.xlsx_grid = Some(grid),
+                        Err(e) => dlg.xlsx_err = Some(e),
+                    }
+                    ctx.request_repaint();
+                }
             }
+        }
+        // Phase #15: draft_mode cần CẢ model (pane phải PDF) lẫn xlsx (pane trái) mới hết loading.
+        if dlg.draft_mode {
+            let model_ready = dlg.model.is_some() || dlg.error.is_some();
+            let xlsx_ready = dlg.xlsx_grid.is_some() || dlg.xlsx_err.is_some();
+            dlg.loading = !(model_ready && xlsx_ready);
         }
     }
 

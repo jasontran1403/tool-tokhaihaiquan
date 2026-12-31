@@ -670,14 +670,23 @@ fn render_user_table(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
                         // HANDOFF v5: nút này dành cho ĐỐI CHIẾU với TỜ KHAI NHÁP (.xlsx trên
                         // server) — Module 5, CHƯA triển khai. Đối chiếu data đã trích xuất thì
                         // click vào BADGE folder (xanh) ở cột Folder.
+                        // Phase #15: Đối chiếu tờ khai nháp — bên trái file ToKhaiHQ…(.xlsx),
+                        // bên phải chứng từ nguồn. Chỉ bật khi đã tạo xong (Done) → mới có file.
+                        let draft_ok = row.status == InvoiceStatus::Done;
                         let btn = egui::Button::new(RichText::new("🔍 Đối chiếu nháp")
-                            .size(12.5).color(Color32::from_rgb(140, 150, 165)));
-                        if ui.add(btn).on_hover_text(
-                            "Đối chiếu với tờ khai nháp (.xlsx) — sẽ triển khai ở Module 5.\n\
-                             Để đối chiếu data đã trích xuất: click badge folder xanh.").clicked() {
-                            app.flash("Đối chiếu tờ khai nháp (.xlsx) sẽ có ở Module 5. \
-                                       Giờ hãy click badge folder xanh để đối chiếu data đã trích.".to_string(),
-                                Color32::from_rgb(90, 140, 200));
+                            .size(12.5).color(if draft_ok {
+                                Color32::from_rgb(90, 140, 200)
+                            } else {
+                                Color32::from_rgb(140, 150, 165)
+                            }));
+                        let r = ui.add_enabled(draft_ok, btn);
+                        if !draft_ok {
+                            r.on_hover_text("Chỉ đối chiếu được sau khi WORKER tạo xong tờ khai (Done).");
+                        } else if r.on_hover_text(
+                            "Đối chiếu tờ khai nháp: bên trái ToKhaiHQ…(.xlsx), bên phải chứng từ nguồn.")
+                            .clicked()
+                        {
+                            app.open_reconcile_draft(row.id, &row.invoice_no, row.flow);
                         }
                     });
                 });
@@ -892,6 +901,44 @@ fn recon_field_card(ui: &mut egui::Ui, f: &crate::models::RField, selected: bool
     resp
 }
 
+/// Phase #15: vẽ bảng file .xlsx tờ khai nháp (pane trái modal Đối chiếu nháp).
+/// Mỗi dòng/ô = String đã parse bằng calamine. Cuộn ngang cho bảng rộng, ô dài cắt + hover full.
+fn draw_xlsx_grid(ui: &mut egui::Ui, grid: &[Vec<String>], text: Color32, muted: Color32) {
+    if grid.is_empty() {
+        ui.add_space(20.0);
+        ui.colored_label(muted, "File tờ khai rỗng.");
+        return;
+    }
+    ui.add_space(2.0);
+    ui.label(RichText::new(format!("Bản xác nhận nội dung tờ khai (.xlsx) — {} dòng", grid.len()))
+        .size(13.5).strong().color(Color32::from_rgb(55, 65, 85)));
+    ui.add_space(6.0);
+    let ncol = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    egui::ScrollArea::horizontal().id_source("recon_xlsx_h").auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Grid::new("recon_xlsx_grid").striped(true)
+                .spacing(egui::vec2(10.0_f32, 3.0_f32))
+                .show(ui, |ui| {
+                    for row in grid {
+                        for c in 0..ncol {
+                            let cell = row.get(c).map(|s| s.as_str()).unwrap_or("");
+                            let nchar = cell.chars().count();
+                            let short: String = if nchar > 40 {
+                                format!("{}…", cell.chars().take(40).collect::<String>())
+                            } else {
+                                cell.to_string()
+                            };
+                            let resp = ui.add(egui::Label::new(RichText::new(short)
+                                .monospace().size(11.5)
+                                .color(if cell.is_empty() { muted } else { text })));
+                            if nchar > 40 { resp.on_hover_text(cell); }
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
 fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
     if app.reconcile_state.is_none() { return; }
     let mut st = app.reconcile_state.take().unwrap();
@@ -947,8 +994,11 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(2.0);
-                ui.label(RichText::new(format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no))
-                    .size(16.0).strong().color(light_text));
+                ui.label(RichText::new(if st.draft_mode {
+                        format!("🔍  Đối chiếu tờ khai nháp — Invoice #{}", st.invoice_no)
+                    } else {
+                        format!("🔍  Đối chiếu — Invoice #{}", st.invoice_no)
+                    }).size(16.0).strong().color(light_text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // "×" (U+00D7) có trong font mặc định — "✕" cũ bị thiếu glyph (hiện ô □).
                     if ui.add(egui::Button::new(RichText::new("×").size(20.0).color(light_muted))
@@ -976,7 +1026,7 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                 return;
             }
             let Some(model) = &model_opt else { return; };
-            if !model.has_ai_data {
+            if !model.has_ai_data && !st.draft_mode {
                 ui.add_space(40.0);
                 ui.colored_label(light_muted, "Invoice này chưa trích xuất data — chưa có gì để đối chiếu.");
                 return;
@@ -1000,6 +1050,24 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
                     }
                     left_sa.show(ui, |ui| {
                         ui.add_space(2.0);
+                        // Phase #15: draft_mode → render bảng file .xlsx tờ khai nháp.
+                        if st.draft_mode {
+                            if let Some(err) = &st.xlsx_err {
+                                ui.add_space(20.0);
+                                ui.colored_label(Color32::from_rgb(200, 70, 70),
+                                    format!("❌ Lỗi đọc file tờ khai: {}", err));
+                            } else if let Some(grid) = &st.xlsx_grid {
+                                draw_xlsx_grid(ui, grid, light_text, light_muted);
+                            } else {
+                                ui.add_space(40.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Đang tải file tờ khai…")
+                                        .color(light_muted));
+                                });
+                            }
+                            return;
+                        }
                         for sec in &model.sections {
                             ui.add_space(10.0);
                             ui.label(RichText::new(&sec.title).size(14.5).strong()

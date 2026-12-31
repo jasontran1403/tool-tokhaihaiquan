@@ -90,6 +90,8 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 # Patch 37.59: ZIP read/write cho module xlsx_sanitize (xlsx = ZIP container).
 # default-features = false → bỏ bzip2/zstd (chỉ cần "deflate" cho xlsx) → giảm size.
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
+# Phase #15: đọc file tờ khai .xlsx để render bảng trong modal Đối chiếu.
+calamine = "0.26"
 
 # Windows-only deps: UI Automation cho ECUS + Win32 API
 [target.'cfg(windows)'.dependencies]
