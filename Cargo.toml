@@ -91,7 +91,10 @@ tungstenite = { version = "0.24", default-features = false, features = ["handsha
 # default-features = false → bỏ bzip2/zstd (chỉ cần "deflate" cho xlsx) → giảm size.
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 # Phase #15: đọc file tờ khai .xlsx để render bảng trong modal Đối chiếu.
-calamine = "0.26"
+# Phase #16: dùng bản mới nhất vì 0.26.1 không build được với zip 2.6.1 (zip 2.3+ đổi
+# ZipFile thành có generic). Bản 0.41 hỗ trợ zip hiện tại; API Reader (worksheet_range_at,
+# rows, Data) giữ nguyên nên code Phase #15 không phải sửa.
+calamine = "0.41"
 
 # Windows-only deps: UI Automation cho ECUS + Win32 API
 [target.'cfg(windows)'.dependencies]
