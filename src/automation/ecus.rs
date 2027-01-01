@@ -4217,7 +4217,7 @@ impl Drop for InputBlockGuard {
     }
 }
 
-fn mouse_click_abs(x: i32, y: i32) {
+pub fn mouse_click_abs(x: i32, y: i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe {
         let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -4244,7 +4244,7 @@ fn mouse_click_abs(x: i32, y: i32) {
 /// Patch 37.22: Kéo-thả chuột (nhấn giữ trái → di → thả) theo toạ độ màn hình tuyệt đối.
 /// Dùng để kéo thumb của scrollbar lên đỉnh trong 1 thao tác.
 /// Di chuyển theo nhiều bước nhỏ để control nhận diện được drag (không "nhảy cóc").
-fn mouse_drag_abs(x_from: i32, y_from: i32, x_to: i32, y_to: i32) {
+pub fn mouse_drag_abs(x_from: i32, y_from: i32, x_to: i32, y_to: i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     if sw <= 0 || sh <= 0 { return; }
