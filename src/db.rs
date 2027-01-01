@@ -27,6 +27,8 @@ impl Db {
         let _ = conn.execute("ALTER TABLE invoices ADD COLUMN ma_loai_hinh TEXT", []);
         // Patch 37.62: STT tờ khai ECUS cấp sau Click Ghi thành công
         let _ = conn.execute("ALTER TABLE invoices ADD COLUMN so_to_khai TEXT", []);
+        // HANDOFF v6 — Phase XML Export: path file .xml ECUS5 sinh ra sau khi Export tờ khai
+        let _ = conn.execute("ALTER TABLE invoices ADD COLUMN tokhai_xml_path TEXT", []);
         tracing::info!("DB opened at {:?} (WAL mode)", db_path);
         Ok(Self { conn })
     }
@@ -340,6 +342,16 @@ impl Db {
             params![so, id],
         )?;
         Ok(())
+    }
+
+    /// HANDOFF v6 — Phase XML Export: Lưu path file .xml tờ khai ECUS5 vừa export.
+    pub fn set_tokhai_xml_path_by_no(&self, invoice_no: &str, xml_path: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE invoices SET tokhai_xml_path = ?1, updated_at = CURRENT_TIMESTAMP
+             WHERE invoice_no = ?2",
+            params![xml_path, invoice_no],
+        )?;
+        Ok(n)
     }
 
     pub fn set_status(

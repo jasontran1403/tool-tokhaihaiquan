@@ -949,6 +949,124 @@ impl ApiClient {
         Ok(())
     }
 
+    /// HANDOFF v6 — Phase XML Export: WORKER đẩy file .xml tờ khai ECUS5 vừa export
+    /// lên server. BE lưu sibling với pdf/xlsx + broadcast `tokhai_xml_ready` WS.
+    /// `flow`: "EXPORT" | "IMPORT" — để BE biết flow folder đích bên USER.
+    pub fn worker_upload_tokhai_xml(
+        &self,
+        invoice_no: &str,
+        flow: FlowType,
+        xml_path: &std::path::Path,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/api/worker/invoice/{}/tokhai-xml",
+            self.base_url, invoice_no
+        );
+        let flow_str = match flow {
+            FlowType::Export => "EXPORT",
+            FlowType::Import => "IMPORT",
+        };
+        let bytes = std::fs::read(xml_path)
+            .map_err(|e| anyhow!("Đọc XML '{}' fail: {}", xml_path.display(), e))?;
+        let fname = xml_path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "tokhai.xml".to_string());
+        let part = reqwest::blocking::multipart::Part::bytes(bytes).file_name(fname);
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("flow", flow_str.to_string())
+            .part("file", part);
+        let resp = self
+            .with_auth(self.http.post(&url).timeout(UPLOAD_TIMEOUT).multipart(form))
+            .send()
+            .map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) {
+            return Err(err);
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Upload tờ khai XML HTTP {}: {}",
+                resp.status(),
+                resp.text().unwrap_or_default()
+            ));
+        }
+        Ok(())
+    }
+
+    /// HANDOFF v6 (Phase #4): USER "Xác nhận import" cho 1 nhóm invoice.
+    /// BE validate reconcile + sleep 5s + xóa XML incorrect + mark imported + trả file
+    /// báo cáo Excel (.xlsx).
+    /// Trả về (file_name, bytes) — caller lưu xuống đĩa / mở bằng app liên kết.
+    pub fn user_confirm_import(&self, invoice_nos: &[String]) -> Result<(String, Vec<u8>)> {
+        let url = format!("{}/api/user/invoices/confirm-import", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self
+            .with_auth(
+                self.http.post(&url).json(&body)
+                    .timeout(std::time::Duration::from_secs(30)),
+            )
+            .send()
+            .map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Confirm-import HTTP {}: {}",
+                resp.status(),
+                resp.text().unwrap_or_default()
+            ));
+        }
+        // Extract file_name from Content-Disposition
+        let fname = resp.headers().get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_filename_from_cd)
+            .unwrap_or_else(|| "Bao_cao_import.xlsx".to_string());
+        let bytes = resp.bytes().map_err(|e| anyhow!("bytes: {}", e))?;
+        Ok((fname, bytes.to_vec()))
+    }
+
+    /// HANDOFF v6 (Phase #4): USER reset invoice (thường là sau khi đối chiếu = incorrect)
+    /// về status `uploaded`. BE xóa ai_data, xlsx, tờ khai .xls, XML; GIỮ file upload gốc.
+    pub fn user_reset_to_uploaded(&self, invoice_nos: &[String]) -> Result<()> {
+        let url = format!("{}/api/user/invoices/reset-to-uploaded", self.base_url);
+        let body = serde_json::json!({ "invoice_nos": invoice_nos });
+        let resp = self
+            .with_auth(
+                self.http.post(&url).json(&body)
+                    .timeout(std::time::Duration::from_secs(15)),
+            )
+            .send()
+            .map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) { return Err(err); }
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Reset-to-uploaded HTTP {}: {}",
+                resp.status(),
+                resp.text().unwrap_or_default()
+            ));
+        }
+        Ok(())
+    }
+
+    /// HANDOFF v6 — Phase XML Export: USER tải file .xml tờ khai về (bytes) sau khi
+    /// nhận WS `tokhai_xml_ready`.
+    pub fn user_download_tokhai_xml(&self, invoice_no: &str) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/api/user/invoice/{}/tokhai-xml",
+            self.base_url, invoice_no
+        );
+        let resp = self
+            .with_auth(self.http.get(&url).timeout(UPLOAD_TIMEOUT))
+            .send()
+            .map_err(|e| anyhow!("Network: {}", e))?;
+        if let Some(err) = Self::check_unauthorized(&resp) {
+            return Err(err);
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!("Download XML HTTP {}", resp.status()));
+        }
+        let bytes = resp.bytes().map_err(|e| anyhow!("bytes: {}", e))?;
+        Ok(bytes.to_vec())
+    }
+
     /// Phase #19: số trang PDF của tờ khai nháp (backend convert .xls/.xlsx → PDF rồi đếm).
     pub fn user_tokhai_pages(&self, invoice_no: &str) -> Result<i32> {
         let url = format!("{}/api/user/reconcile/{}/tokhai-pages", self.base_url, invoice_no);
@@ -1106,4 +1224,62 @@ fn guess_mime(name: &str) -> &'static str {
 
 fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// HANDOFF v6 (Phase #4): parse Content-Disposition để lấy filename. Ưu tiên
+/// `filename*=UTF-8''<percent-encoded>` (đúng UTF-8), fallback `filename="..."`.
+fn parse_filename_from_cd(cd: &str) -> Option<String> {
+    // filename*=UTF-8''<enc>
+    if let Some(i) = cd.find("filename*=") {
+        let rest = &cd[i + "filename*=".len()..];
+        let enc_part = rest.split(';').next().unwrap_or("").trim();
+        // UTF-8''<percent-encoded>
+        if let Some(eq) = enc_part.find("''") {
+            let enc = &enc_part[eq + 2..];
+            let decoded = url::form_urlencoded::parse(enc.as_bytes())
+                .map(|(k, _)| k.into_owned()).next();
+            // form_urlencoded decode không đúng — dùng percent decode
+            if let Ok(dec) = percent_decode(enc) {
+                return Some(dec);
+            }
+            if let Some(d) = decoded { return Some(d); }
+        }
+    }
+    // filename="..."
+    if let Some(i) = cd.find("filename=") {
+        let rest = &cd[i + "filename=".len()..];
+        let raw = rest.split(';').next().unwrap_or("").trim();
+        let name = raw.trim_matches('"').to_string();
+        if !name.is_empty() { return Some(name); }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> Result<String, std::string::FromUtf8Error> {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i+1]);
+            let lo = hex_val(bytes[i+2]);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

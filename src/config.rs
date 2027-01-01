@@ -10,10 +10,20 @@ pub struct WorkerConfig {
     /// None = chưa cấu hình → dùng DEFAULT_TOKHAI_EXPORT_DIR.
     #[serde(default)]
     pub tokhai_export_dir: Option<String>,
+
+    /// HANDOFF v6 — Phase XML Export: folder ECUS5 export file .xml tờ khai khi bấm
+    /// "Export tờ khai..." trong window "Export, Import tờ khai". Mặc định theo ECUS5
+    /// setting (`C:\Users\<user>\Desktop\ECUSDATA\TemplateXML`). WORKER cần biết
+    /// folder này để scan file `ECUS5VNACCS2018_ToKhai__STT<stt>.xml` sau khi export.
+    #[serde(default)]
+    pub ecus_xml_export_dir: Option<String>,
 }
 
 /// Default khi user chưa cấu hình (ECUS cài mặc định hay đặt ECUSDATA ở gốc C:).
 pub const DEFAULT_TOKHAI_EXPORT_DIR: &str = r"C:\ECUSDATA\Tempts";
+
+/// Default folder XML export của ECUS5 theo máy Samtec (`Desktop\ECUSDATA\TemplateXML`).
+pub const DEFAULT_ECUS_XML_EXPORT_DIR: &str = r"C:\Users\haing\Desktop\ECUSDATA\TemplateXML";
 
 fn config_path() -> Option<std::path::PathBuf> {
     dirs::data_local_dir().map(|p| p.join("tokhai_tool").join("worker_config.json"))
@@ -55,6 +65,21 @@ pub fn tokhai_export_dir() -> String {
         .unwrap_or_else(|| DEFAULT_TOKHAI_EXPORT_DIR.to_string())
 }
 
+/// Đặt folder ECUS export XML (user chọn bằng folder picker) + lưu xuống file.
+pub fn set_ecus_xml_export_dir(dir: &str) -> anyhow::Result<()> {
+    let mut cfg = load_worker_config();
+    cfg.ecus_xml_export_dir = Some(dir.to_string());
+    save_worker_config(&cfg)
+}
+
+/// Lấy folder ECUS export XML đang cấu hình, fallback DEFAULT nếu chưa đặt/để trống.
+pub fn ecus_xml_export_dir() -> String {
+    load_worker_config()
+        .ecus_xml_export_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ECUS_XML_EXPORT_DIR.to_string())
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // Phase #14: folder lưu file tờ khai ở máy USER — Desktop/<NHAP|XUAT>/<invoice_no>/.
 // Dùng dirs::desktop_dir() nên máy nào cũng trỏ đúng Desktop của user đó.
@@ -82,6 +107,20 @@ pub fn ensure_user_tokhai_dir(flow: &str, invoice_no: &str) -> Option<std::path:
     Some(dir)
 }
 
+/// HANDOFF v6 — Phase XML Export: folder chứa file .xml ở máy USER.
+/// Sibling với các folder invoice: `Desktop/<NHAP|XUAT>/` (chính là root flow folder,
+/// không có <invoice_no> subfolder).
+pub fn user_xml_dir(flow: &str) -> Option<std::path::PathBuf> {
+    Some(dirs::desktop_dir()?.join(flow_folder(flow)))
+}
+
+/// Tạo (nếu chưa có) folder XML ở USER và trả về path.
+pub fn ensure_user_xml_dir(flow: &str) -> Option<std::path::PathBuf> {
+    let dir = user_xml_dir(flow)?;
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
 /// Xóa folder invoice ở CẢ NHAP lẫn XUAT (dùng khi xóa invoice / WORKER reset — không cần biết flow).
 /// Trả về số folder đã xóa.
 pub fn delete_user_tokhai_dirs(invoice_no: &str) -> usize {
@@ -95,4 +134,43 @@ pub fn delete_user_tokhai_dirs(invoice_no: &str) -> usize {
         }
     }
     n
+}
+
+/// HANDOFF v6 (Phase #3): Xóa 1 file .xml ở Desktop/<flow>/<file_name>. Trả true nếu xóa được.
+pub fn delete_user_xml_file(flow: &str, file_name: &str) -> bool {
+    if file_name.trim().is_empty() { return false; }
+    let Some(dir) = user_xml_dir(flow) else { return false; };
+    // Chống path traversal: chỉ lấy tên cuối cùng.
+    let safe_name = std::path::Path::new(file_name)
+        .file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.to_string());
+    let p = dir.join(&safe_name);
+    if p.is_file() {
+        std::fs::remove_file(&p).is_ok()
+    } else {
+        false
+    }
+}
+
+/// HANDOFF v6 (Phase #3): Quét CẢ NHAP lẫn XUAT, xóa file có tên trùng `file_name`.
+/// Dùng khi không chắc flow (vd reset). Trả số file đã xóa.
+pub fn delete_user_xml_file_any_flow(file_name: &str) -> usize {
+    let mut n = 0;
+    for f in ["EXPORT", "IMPORT"] {
+        if delete_user_xml_file(f, file_name) { n += 1; }
+    }
+    n
+}
+
+/// HANDOFF v6 (Phase #3): Xóa folder cache invoice của WORKER (file downloaded để feed ECUS).
+/// Path: `%LOCALAPPDATA%/tokhai_tool/invoices/<invoice_no>/`. Trả true nếu folder tồn tại
+/// và xóa được.
+pub fn delete_worker_invoice_cache(invoice_no: &str) -> bool {
+    let Some(base) = dirs::data_local_dir() else { return false; };
+    let dir = base.join("tokhai_tool").join("invoices").join(invoice_no);
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir).is_ok()
+    } else {
+        false
+    }
 }

@@ -14,6 +14,15 @@ pub mod dialog;
 pub mod ecus;
 #[cfg(windows)]
 pub mod locator;
+// HANDOFF v6 — Phase XML Export: sau khi tất cả invoice trong JOB tạo tờ khai xong,
+// mở ECUS5 "Export, import dữ liệu CX" → tick theo STT → Export ra file .xml.
+#[cfg(windows)]
+pub mod xml_export;
+
+#[cfg(windows)]
+pub use xml_export::{
+    export_xml_for_job, XmlExportFail, XmlExportItem, XmlExportOk, XmlExportResult,
+};
 
 use crate::api_client::AiExtractData;
 use crate::models::{EcusStartStep, FinalAction, FlowType};

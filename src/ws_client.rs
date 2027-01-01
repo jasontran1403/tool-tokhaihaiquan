@@ -55,6 +55,14 @@ pub struct WsEvent {
     /// match local SQLite (local ID ≠ backend ID sau upsert_from_backend).
     #[serde(default)]
     pub invoice_nos: Option<Vec<String>>,
+    /// HANDOFF v6 (Phase #3): xml_files khi event = "invoice_deleted" — USER dùng để
+    /// xóa file .xml ở Desktop/<NHAP|XUAT>/ (sibling với folder invoice).
+    #[serde(default)]
+    pub xml_files: Option<Vec<WsXmlFileInfo>>,
+    /// HANDOFF v6 (Phase #4): deleted_xml_files khi event = "invoice_imported" hoặc
+    /// "invoice_reset" — USER xóa file .xml tương ứng ở Desktop/<NHAP|XUAT>/.
+    #[serde(default)]
+    pub deleted_xml_files: Option<Vec<WsXmlFileInfo>>,
     /// Patch 37.63.7: fields cho event = "ecus_progress"
     #[serde(default)]
     pub invoice_id: Option<i64>,
@@ -73,6 +81,14 @@ pub struct WsEvent {
     pub first_error_message: Option<String>,
     #[serde(default)]
     pub total_ms: Option<i64>,
+}
+
+/// HANDOFF v6 (Phase #3): 1 file .xml trong event invoice_deleted.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WsXmlFileInfo {
+    pub invoice_no: String,
+    pub flow: String,      // "EXPORT" | "IMPORT"
+    pub file_name: String, // vd "ECUS5VNACCS2018_ToKhai__STT1034.xml"
 }
 
 /// 1 invoice trong event job_done

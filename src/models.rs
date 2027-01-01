@@ -97,6 +97,10 @@ pub enum InvoiceStatus {
     EcusProcessing,
     Done,
     Error,
+    /// HANDOFF v6 (Phase #4): USER đã bấm "Xác nhận import" + xác nhận → invoice
+    /// không cho trích xuất / tạo tờ khai / xác nhận lại nữa. Chỉ xóa (USER) /
+    /// reset (WORKER) được.
+    Imported,
 }
 
 impl InvoiceStatus {
@@ -112,6 +116,7 @@ impl InvoiceStatus {
             Self::EcusProcessing => "ecus_processing",
             Self::Done => "done",
             Self::Error => "error",
+            Self::Imported => "imported",
         }
     }
     pub fn from_str(s: &str) -> Self {
@@ -125,6 +130,7 @@ impl InvoiceStatus {
             "ecus_processing" => Self::EcusProcessing,
             "done" => Self::Done,
             "error" => Self::Error,
+            "imported" => Self::Imported,
             _ => Self::Uploaded,
         }
     }
@@ -140,10 +146,12 @@ impl InvoiceStatus {
             Self::EcusProcessing => "Đang tạo tờ khai",
             Self::Done => "Đã tạo tờ khai thành công",
             Self::Error => "Tạo tờ khai lỗi",
+            Self::Imported => "Đã import",
         }
     }
     pub fn is_selectable(&self) -> bool {
         // AiDoneWaitOcr = AI xong (xlsx sẵn) → chọn được để tạo tờ khai, dù OCR chưa xong.
+        // Phase #4: Imported KHÔNG cho chọn để xử lý lại / xác nhận lại.
         matches!(self, Self::Uploaded | Self::Ready | Self::Done | Self::Error
             | Self::AiDoneWaitOcr)
     }
@@ -156,6 +164,17 @@ impl InvoiceStatus {
     pub fn is_processing(&self) -> bool {
         matches!(self, Self::Queued | Self::AiProcessing | Self::EcusProcessing
             | Self::AiDoneWaitOcr | Self::OcrDoneWaitAi)
+    }
+
+    /// Phase #4: Invoice đã import → KHÔNG cho trích xuất lại / tạo tờ khai / xác nhận
+    /// import lại. Chỉ cho xóa (USER) / reset (WORKER).
+    pub fn is_imported(&self) -> bool {
+        matches!(self, Self::Imported)
+    }
+    /// Phase #4: Done + đã đối chiếu nháp mới được bấm "Xác nhận import".
+    /// (Điều kiện về reconcile_status check riêng ở app_user.)
+    pub fn can_be_confirmed(&self) -> bool {
+        matches!(self, Self::Done)
     }
     /// Patch 37.63: Warning invoice → WORKER skip ECUS, cho AI chạy bình thường.
     pub fn is_warning(&self) -> bool {
@@ -174,6 +193,7 @@ impl InvoiceStatus {
             Self::EcusProcessing => (C::from_rgb(205, 230, 255), C::from_rgb(35, 65, 100)),
             Self::Done => (C::from_rgb(190, 230, 190), C::from_rgb(35, 85, 40)),
             Self::Error => (C::from_rgb(255, 215, 215), C::from_rgb(110, 40, 40)),
+            Self::Imported => (C::from_rgb(200, 220, 255), C::from_rgb(45, 60, 110)),
         };
         Some(if is_dark { dark } else { light })
     }
@@ -190,6 +210,7 @@ impl InvoiceStatus {
             Self::EcusProcessing => (C::from_rgb(30, 85, 160), C::from_rgb(130, 180, 240)),
             Self::Done => (C::from_rgb(30, 110, 40), C::from_rgb(100, 220, 120)),
             Self::Error => (C::from_rgb(170, 40, 40), C::from_rgb(240, 120, 120)),
+            Self::Imported => (C::from_rgb(50, 70, 150), C::from_rgb(160, 185, 245)),
         };
         if is_dark { dark } else { light }
     }

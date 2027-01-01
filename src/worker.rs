@@ -291,21 +291,54 @@ fn run_loop(
                     }
                 }
 
-                // Patch 37.63.8 → 37.63.17: handle invoice_deleted event (USER xóa → WORKER sync local)
+                // Patch 37.63.8 → 37.63.17 + Phase #3: handle invoice_deleted event
+                // (USER xóa → WORKER sync local; WORKER reset → USER sync Desktop).
                 if ev.event == "invoice_deleted" {
                     let owner_id = ev.owner_id.unwrap_or(0);
                     let ids = ev.invoice_ids.clone().unwrap_or_default();
                     let invoice_nos = ev.invoice_nos.clone().unwrap_or_default();
-                    // Phase #14: USER xóa folder tờ khai trên Desktop (xóa invoice / WORKER
-                    // reset đều broadcast invoice_deleted → dọn Desktop/NHAP|XUAT/<no>/).
-                    if !is_worker_ws.load(Ordering::SeqCst) {
+                    let xml_files = ev.xml_files.clone().unwrap_or_default();
+
+                    let is_worker = is_worker_ws.load(Ordering::SeqCst);
+
+                    if is_worker {
+                        // Phase #3: WORKER side — xóa folder cache download
+                        // %LOCALAPPDATA%/tokhai_tool/invoices/<no>/ (HANG NHAP/XUAT,
+                        // pdf, tờ khai .xls, XML đều nằm trong folder này).
+                        for no in &invoice_nos {
+                            if crate::config::delete_worker_invoice_cache(no) {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Đã xóa cache WORKER cho {}", no) });
+                            }
+                        }
+                    } else {
+                        // USER side:
+                        // 1) Phase #14: xóa folder tờ khai Desktop/NHAP|XUAT/<no>/
+                        //    (chứa ToKhaiHQ7N_.pdf / ToKhaiHQ7X_.pdf đã download).
                         for no in &invoice_nos {
                             if crate::config::delete_user_tokhai_dirs(no) > 0 {
                                 let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
                                     message: format!("🗑 Đã xóa folder tờ khai cho {}", no) });
                             }
                         }
+                        // 2) Phase #3: xóa các file .xml sibling ở Desktop/<NHAP|XUAT>/.
+                        //    BE gửi chính xác {invoice_no, flow, file_name} → delete đúng file.
+                        for x in &xml_files {
+                            if crate::config::delete_user_xml_file(&x.flow, &x.file_name) {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Đã xóa XML {} ({})",
+                                                     x.file_name, x.invoice_no) });
+                            } else {
+                                // Fallback: nếu flow mismatch hoặc empty → quét cả 2.
+                                let n = crate::config::delete_user_xml_file_any_flow(&x.file_name);
+                                if n > 0 {
+                                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                        message: format!("🗑 Đã xóa XML {} (fallback)", x.file_name) });
+                                }
+                            }
+                        }
                     }
+
                     if !ids.is_empty() || !invoice_nos.is_empty() {
                         let _ = msg_tx.send(WorkerMsg::InvoiceDeleted {
                             owner_id, ids, invoice_nos,
@@ -356,6 +389,118 @@ fn run_loop(
                                     Err(e) => { let _ = msg_tx2.send(WorkerMsg::Log {
                                         level: LogLevel::Warn,
                                         message: format!("⚠ Tải file tờ khai {} fail: {}", no, e) }); }
+                                }
+                            }).ok();
+                        }
+                    }
+                    hub.deliver(ev);
+                    continue;
+                }
+
+                // HANDOFF v6 (Phase #4): invoice_imported — USER đã "Xác nhận import".
+                // BE đã xóa XML của incorrect + mark status=imported. Client side:
+                //   - USER: xóa các deleted_xml_files ở Desktop/<flow>/
+                //   - Cả 2: refetch list invoice để thấy status "Đã import".
+                if ev.event == "invoice_imported" {
+                    let is_user = !is_worker_ws.load(Ordering::SeqCst);
+                    let mine = current_user_id.is_some() && ev.owner_id == current_user_id;
+                    let deleted_xml = ev.deleted_xml_files.clone().unwrap_or_default();
+                    if is_user && mine {
+                        for x in &deleted_xml {
+                            if crate::config::delete_user_xml_file(&x.flow, &x.file_name)
+                                || crate::config::delete_user_xml_file_any_flow(&x.file_name) > 0
+                            {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Xóa XML incorrect {} ({})",
+                                                     x.file_name, x.invoice_no) });
+                            }
+                        }
+                    }
+                    let _ = msg_tx.send(WorkerMsg::AllChanged);
+                    hub.deliver(ev);
+                    continue;
+                }
+
+                // HANDOFF v6 (Phase #4): invoice_reset — USER reset invoice incorrect về
+                // uploaded. BE đã xóa XML + xlsx + tờ khai .xls; GIỮ file upload gốc.
+                // Client side cần:
+                //   - USER: xóa folder Desktop/<flow>/<no>/ + XML sibling
+                //   - WORKER: xóa cache folder invoices/<no>/
+                if ev.event == "invoice_reset" {
+                    let is_user = !is_worker_ws.load(Ordering::SeqCst);
+                    let mine = current_user_id.is_some() && ev.owner_id == current_user_id;
+                    let invoice_nos = ev.invoice_nos.clone().unwrap_or_default();
+                    let deleted_xml = ev.deleted_xml_files.clone().unwrap_or_default();
+                    if is_user && mine {
+                        for no in &invoice_nos {
+                            if crate::config::delete_user_tokhai_dirs(no) > 0 {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Reset: xóa folder tờ khai {}", no) });
+                            }
+                        }
+                        for x in &deleted_xml {
+                            if crate::config::delete_user_xml_file(&x.flow, &x.file_name)
+                                || crate::config::delete_user_xml_file_any_flow(&x.file_name) > 0
+                            {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Reset: xóa XML {} ({})",
+                                                     x.file_name, x.invoice_no) });
+                            }
+                        }
+                    } else if is_worker_ws.load(Ordering::SeqCst) {
+                        for no in &invoice_nos {
+                            if crate::config::delete_worker_invoice_cache(no) {
+                                let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+                                    message: format!("🗑 Reset: xóa cache WORKER {}", no) });
+                            }
+                        }
+                    }
+                    let _ = msg_tx.send(WorkerMsg::AllChanged);
+                    hub.deliver(ev);
+                    continue;
+                }
+
+                // HANDOFF v6 — Phase XML Export: tokhai_xml_ready — WORKER đã đẩy file .xml
+                // tờ khai lên server. USER (chính chủ) fetch file về Desktop/<NHAP|XUAT>/
+                // (sibling với folder invoice, KHÔNG vào trong folder invoice).
+                if ev.event == "tokhai_xml_ready" {
+                    let is_user = !is_worker_ws.load(Ordering::SeqCst);
+                    let mine = current_user_id.is_some() && ev.owner_id == current_user_id;
+                    if is_user && mine {
+                        let no = ev.invoice_no.clone().unwrap_or_default();
+                        let flow = ev.flow.clone().unwrap_or_default();
+                        let fname = ev.file_name.clone().unwrap_or_default();
+                        let token = token_handle_ws.read().unwrap().clone();
+                        let msg_tx2 = msg_tx.clone();
+                        if !no.is_empty() && !fname.is_empty() {
+                            thread::Builder::new().name("tokhai-xml-fetch".into()).spawn(move || {
+                                let api = match ApiClient::new() { Ok(a) => a, Err(_) => return };
+                                api.set_token(token);
+                                match api.user_download_tokhai_xml(&no) {
+                                    Ok(bytes) => {
+                                        if let Some(dir) =
+                                            crate::config::ensure_user_xml_dir(&flow)
+                                        {
+                                            let dst = dir.join(&fname);
+                                            match std::fs::write(&dst, &bytes) {
+                                                Ok(_) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                                    level: LogLevel::Success,
+                                                    message: format!("📥 Đã nhận XML tờ khai {} → {}",
+                                                        no, dst.display()) }); }
+                                                Err(e) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                                    level: LogLevel::Warn,
+                                                    message: format!("⚠ Ghi XML {} fail: {}", no, e) }); }
+                                            }
+                                        } else {
+                                            let _ = msg_tx2.send(WorkerMsg::Log {
+                                                level: LogLevel::Warn,
+                                                message: format!("⚠ Không xác định được Desktop folder cho XML {}", no),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => { let _ = msg_tx2.send(WorkerMsg::Log {
+                                        level: LogLevel::Warn,
+                                        message: format!("⚠ Tải XML {} fail: {}", no, e) }); }
                                 }
                             }).ok();
                         }
@@ -1695,12 +1840,134 @@ fn handle_ecus_stage(
         }
     }
 
+    // HANDOFF v6 — Phase XML Export: sau khi TẤT CẢ invoice trong wave xong ECUS,
+    // mở menu "Export, import dữ liệu CX" → tick theo STT → Export file .xml →
+    // upload lên BE. CHỈ chạy nếu wave KHÔNG bị stopped và có ít nhất 1 invoice
+    // `done` có STT. Không cần attach MAIN window thêm (sẽ dùng attach trong module).
+    if !stopped.load(Ordering::SeqCst) {
+        xml_export_phase(db, &ids, msg_tx, api_ref);
+    } else {
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+            message: "⏭ Skip phase XML Export vì đang bị dừng".into() });
+    }
+
     // HANDOFF v5 (M4): đảm bảo wave đóng (mọi nhánh break — lỗi/stop/hết hàng đợi).
     { let mut w = ECUS_WORK.lock(); w.active = false; w.queue.clear(); }
     overlay.lock().active_jobs.clear();
     let _ = msg_tx.send(WorkerMsg::ActiveJobsChanged(vec![]));
     let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
         message: "──── Kết thúc đợt xử lý ────".into() });
+}
+
+/// HANDOFF v6 — Phase XML Export: xuất file .xml cho các invoice `done` (có STT)
+/// của wave vừa xong. Gom theo flow (XK/NK) → tự mở ECUS5 menu "Export, import
+/// dữ liệu CX" → tick theo STT → Export. Upload từng file .xml lên BE.
+#[cfg(windows)]
+fn xml_export_phase(
+    db: &Db,
+    wave_ids: &[i64],
+    msg_tx: &Sender<WorkerMsg>,
+    api_ref: Option<&ApiClient>,
+) {
+    use crate::automation::{export_xml_for_job, XmlExportItem};
+    use crate::automation::locator::Locator;
+
+    let items: Vec<XmlExportItem> = wave_ids
+        .iter()
+        .filter_map(|id| db.get_invoice(*id).ok().flatten())
+        .filter(|inv| {
+            inv.status == crate::models::InvoiceStatus::Done
+                && inv.so_to_khai.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        })
+        .map(|inv| XmlExportItem {
+            invoice_no: inv.invoice_no.clone(),
+            so_to_khai: inv.so_to_khai.unwrap_or_default().trim().to_string(),
+            flow: inv.flow,
+        })
+        .collect();
+
+    if items.is_empty() {
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: "⏭ XML Export: không có invoice done có STT, skip".into() });
+        return;
+    }
+
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Info,
+        message: format!("📤 XML Export: bắt đầu cho {} tờ khai", items.len()) });
+
+    let export_folder_str = crate::config::ecus_xml_export_dir();
+    let export_folder = std::path::PathBuf::from(&export_folder_str);
+    if !export_folder.is_dir() {
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+            message: format!("❌ XML Export folder không tồn tại: {} — configure lại trong Cài đặt WORKER",
+                             export_folder_str) });
+        return;
+    }
+
+    // Attach main ECUS5 window
+    let main_win = match Locator::attach_main_only() {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ XML Export: không attach được ECUS5: {}", e) });
+            return;
+        }
+    };
+
+    let msg_tx_c = msg_tx.clone();
+    let progress = move |step: &str, pct: f32| {
+        let _ = msg_tx_c.send(WorkerMsg::Log { level: LogLevel::Info,
+            message: format!("  [XML] {} ({:.0}%)", step, pct) });
+    };
+
+    let result = match export_xml_for_job(&main_win, items, &export_folder, &progress) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Error,
+                message: format!("❌ XML Export phase lỗi: {}", e) });
+            return;
+        }
+    };
+
+    // Upload từng file lên BE
+    for ok in &result.succeeded {
+        if let Some(api) = api_ref {
+            match api.worker_upload_tokhai_xml(&ok.invoice_no, ok.flow, &ok.xml_path) {
+                Ok(_) => {
+                    let _ = db.set_tokhai_xml_path_by_no(
+                        &ok.invoice_no,
+                        ok.xml_path.to_string_lossy().as_ref(),
+                    );
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+                        message: format!("📤 XML uploaded: {} (STT {})",
+                                         ok.invoice_no, ok.so_to_khai) });
+                }
+                Err(e) => {
+                    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+                        message: format!("⚠ Upload XML {} fail: {}", ok.invoice_no, e) });
+                }
+            }
+        }
+    }
+    for fail in &result.failed {
+        let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Warn,
+            message: format!("⚠ XML Export {} (STT {}) FAIL: {}",
+                             fail.invoice_no, fail.so_to_khai, fail.reason) });
+    }
+
+    let _ = msg_tx.send(WorkerMsg::Log { level: LogLevel::Success,
+        message: format!("✅ XML Export xong: {} thành công, {} lỗi",
+                         result.succeeded.len(), result.failed.len()) });
+}
+
+#[cfg(not(windows))]
+fn xml_export_phase(
+    _db: &Db,
+    _wave_ids: &[i64],
+    _msg_tx: &Sender<WorkerMsg>,
+    _api_ref: Option<&ApiClient>,
+) {
+    // Stub cho non-Windows — phase này chỉ chạy được khi có ECUS5.
 }
 /// Patch 37.63.23: tải file từ backend về temp local cho các invoice. Trả về list ID
 /// đã download thành công (hoặc đã có file sẵn từ trước). Dùng chung bởi handlers
