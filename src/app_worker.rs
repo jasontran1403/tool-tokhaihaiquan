@@ -300,6 +300,53 @@ fn render_worker_toolbar(app: &mut ToKhaiApp, ui: &mut egui::Ui) {
             }
         }
 
+        // HANDOFF v6 (Phase #1): Cấu hình folder ECUS5 export XML (menu Hệ thống → 17
+        // → 2 CX → Export tờ khai... → file ECUS5VNACCS2018_ToKhai__STT<stt>.xml).
+        // Per-máy — mỗi WORKER cài ECUS ở Desktop khác (`C:\Users\<user>\Desktop\ECUSDATA\TemplateXML`).
+        // Màu badge vàng cam để phân biệt với "file Tờ khai" (green).
+        let cur_xml_dir = crate::config::ecus_xml_export_dir();
+        let xml_configured = crate::config::ecus_xml_export_dir_configured();
+        let xml_btn_fill = if xml_configured {
+            Color32::from_rgb(70, 110, 70)  // green when configured
+        } else {
+            Color32::from_rgb(160, 120, 40)  // amber when using fallback default
+        };
+        let xml_btn = ui.add(egui::Button::new(
+                RichText::new("📁 Cấu hình file XML").size(11.5)
+                    .color(Color32::WHITE).strong())
+            .fill(xml_btn_fill)
+            .min_size(egui::vec2(0.0_f32, BTN_H_W - 4.0_f32))
+            .rounding(4.0_f32));
+        let hover = if xml_configured {
+            format!("Chọn folder ECUS5 export XML tờ khai.\nĐang dùng (đã cấu hình): {}",
+                    cur_xml_dir)
+        } else {
+            format!("⚠ CHƯA cấu hình — đang dùng mặc định theo Desktop: {}\n\
+                     Nếu path này không tồn tại, XML Export sẽ fail.\n\
+                     Bấm để chọn folder TemplateXML của ECUS5.", cur_xml_dir)
+        };
+        if xml_btn.on_hover_text(hover).clicked() {
+            // Start từ folder hiện tại (hoặc Desktop) để user dễ navigate
+            let start_dir = std::path::PathBuf::from(&cur_xml_dir);
+            let start_dir = if start_dir.is_dir() { start_dir }
+                else { dirs::desktop_dir().unwrap_or_default() };
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("Chọn folder TemplateXML (ECUS export XML tờ khai)")
+                .set_directory(&start_dir)
+                .pick_folder()
+            {
+                let path = folder.to_string_lossy().to_string();
+                match crate::config::set_ecus_xml_export_dir(&path) {
+                    Ok(_) => {
+                        crate::models::ui_log(LogLevel::Info,
+                            format!("✅ Đã đặt folder ECUS XML export: {}", path));
+                    }
+                    Err(e) => crate::models::ui_log(LogLevel::Warn,
+                        format!("⚠ Lưu cấu hình folder XML fail: {}", e)),
+                }
+            }
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add(egui::Button::new(RichText::new("🚪 Đăng xuất").size(12.5))
                     .min_size(egui::vec2(100.0_f32, BTN_H_W))).clicked()

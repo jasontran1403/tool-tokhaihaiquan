@@ -22,8 +22,15 @@ pub struct WorkerConfig {
 /// Default khi user chưa cấu hình (ECUS cài mặc định hay đặt ECUSDATA ở gốc C:).
 pub const DEFAULT_TOKHAI_EXPORT_DIR: &str = r"C:\ECUSDATA\Tempts";
 
-/// Default folder XML export của ECUS5 theo máy Samtec (`Desktop\ECUSDATA\TemplateXML`).
-pub const DEFAULT_ECUS_XML_EXPORT_DIR: &str = r"C:\Users\haing\Desktop\ECUSDATA\TemplateXML";
+/// HANDOFF v6 — resolve default folder XML export động theo Desktop của user hiện tại:
+/// `<Desktop>\ECUSDATA\TemplateXML`. Mỗi máy WORKER có user khác nhau — không hardcode.
+/// Fallback `C:\ECUSDATA\TemplateXML` nếu không xác định được Desktop.
+pub fn default_ecus_xml_export_dir() -> String {
+    dirs::desktop_dir()
+        .map(|d| d.join("ECUSDATA").join("TemplateXML")
+            .to_string_lossy().to_string())
+        .unwrap_or_else(|| r"C:\ECUSDATA\TemplateXML".to_string())
+}
 
 fn config_path() -> Option<std::path::PathBuf> {
     dirs::data_local_dir().map(|p| p.join("tokhai_tool").join("worker_config.json"))
@@ -72,12 +79,20 @@ pub fn set_ecus_xml_export_dir(dir: &str) -> anyhow::Result<()> {
     save_worker_config(&cfg)
 }
 
-/// Lấy folder ECUS export XML đang cấu hình, fallback DEFAULT nếu chưa đặt/để trống.
+/// Lấy folder ECUS export XML đang cấu hình, fallback default động theo Desktop user.
 pub fn ecus_xml_export_dir() -> String {
     load_worker_config()
         .ecus_xml_export_dir
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ECUS_XML_EXPORT_DIR.to_string())
+        .unwrap_or_else(default_ecus_xml_export_dir)
+}
+
+/// True nếu user đã cấu hình XML export dir (không phải fallback).
+pub fn ecus_xml_export_dir_configured() -> bool {
+    load_worker_config()
+        .ecus_xml_export_dir
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
