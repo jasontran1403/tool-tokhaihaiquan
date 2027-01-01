@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::automation::locator::Locator;
+use crate::automation::locator::{get_rect, Locator, Rect};
 use crate::models::{ui_log, ui_log_info, FlowType, LogLevel};
 use crate::automation::timing::{self, StepKind};
 
@@ -221,15 +221,44 @@ fn run_one_flow(
         lerp(pct_start, pct_end, 0.15),
     );
 
-    // TẠM THỜI: không scroll, chỉ duyệt rows hiện ra trong snapshot.
-    // Khi user supply AccessibilityInsights của scrollbar, bổ sung scroll loop ở đây.
-    let found = tick_rows_by_stt(form, &stts_wanted, &mut ticked)?;
-    ui_log_info(format!(
-        "[xml_export/{:?}] tick {} rows (yêu cầu {})",
-        flow,
-        found,
-        stts_wanted.len()
-    ));
+    // HANDOFF v6: Loop tick + scroll — mỗi "page":
+    //   1. Snapshot grid → tick các row visible có STT trong stts_wanted
+    //   2. Nếu còn STT chưa tick + scrollbar chưa ở đáy → click "Page down" → refresh
+    //   3. Exit khi đã đủ STT hoặc scrollbar ở đáy hoặc đã duyệt MAX_PAGES (safety).
+    const MAX_PAGES: usize = 50; // 50 page × ~30 rows = 1500 invoice — quá đủ
+    let mut page = 0usize;
+    let mut total_found = 0usize;
+    loop {
+        form.invalidate_snapshot_full(); // force re-scan sau scroll (snapshot stale)
+        let found = tick_rows_by_stt(form, &stts_wanted, &mut ticked)?;
+        total_found += found;
+        ui_log_info(format!(
+            "[xml_export/{:?}] page {} — tick {} rows (tổng {}/{})",
+            flow, page, found, ticked.len(), stts_wanted.len()
+        ));
+
+        // Đã đủ STT → dừng
+        if ticked.len() >= stts_wanted.len() { break; }
+        // Safety: đã duyệt quá nhiều page
+        page += 1;
+        if page >= MAX_PAGES {
+            ui_log(LogLevel::Warn, format!(
+                "[xml_export/{:?}] Đã scan {} page nhưng chỉ tick được {}/{} STT — dừng",
+                flow, page, ticked.len(), stts_wanted.len()));
+            break;
+        }
+
+        // Thử scroll 1 trang xuống. Nếu fail (không có scrollbar / đã ở đáy) → break.
+        if !scroll_grid_page_down(form)? {
+            ui_log_info(format!(
+                "[xml_export/{:?}] Scrollbar ở đáy hoặc không có — dừng scan",
+                flow));
+            break;
+        }
+        // Đợi ECUS5 reload rows sau scroll
+        thread::sleep(Duration::from_millis(400));
+    }
+    let _ = total_found;
 
     // Những STT không tìm thấy → fail, ghi lý do
     let not_found: Vec<&XmlExportItem> = items
@@ -513,6 +542,92 @@ fn tick_rows_by_stt(
         }
     }
     Ok(n_ticked)
+}
+
+// ───────────────────── Scroll helpers ─────────────────────
+
+/// Scroll grid xuống 1 trang bằng cách click button "Page down" của scrollbar dọc.
+///
+/// UIA tree của ECUS5 "Export, Import tờ khai" window:
+/// ```
+/// window 'Export, Import tờ khai'
+///   group 'Kết quả tìm kiếm'
+///     pane ''
+///       scroll bar ''
+///         button 'Line up'
+///         thumb 'Position'     ← BoundingRectangle thay đổi khi scroll
+///         button 'Page down'   ← click để scroll 1 trang
+///         button 'Line down'
+/// ```
+///
+/// Return:
+/// - `Ok(true)`  nếu đã scroll (thumb bounding rect di chuyển)
+/// - `Ok(false)` nếu không có scrollbar HOẶC đã ở đáy (thumb không di chuyển sau click)
+/// - `Err(_)`    nếu lỗi nghiêm trọng khi lấy UIA
+fn scroll_grid_page_down(form: &Locator) -> Result<bool> {
+    // 1. Lấy thumb rect BEFORE. Nếu không có thumb → grid fit viewport, không cần scroll.
+    let thumb_before_opt = find_vertical_thumb_rect(form);
+    if thumb_before_opt.is_none() {
+        ui_log_info("[xml_export] Không tìm thấy thumb scrollbar — grid vừa khung".to_string());
+        return Ok(false);
+    }
+    let thumb_before = thumb_before_opt.unwrap();
+
+    // 2. Invoke "Page down" button.
+    if let Err(e) = form.invoke_name("Page down") {
+        ui_log_info(format!("[xml_export] Không invoke 'Page down': {} — coi như không có scroll", e));
+        return Ok(false);
+    }
+
+    // 3. Đợi ECUS5 render rows mới
+    thread::sleep(Duration::from_millis(300));
+
+    // 4. Lấy thumb rect AFTER
+    let thumb_after = match find_vertical_thumb_rect(form) {
+        Some(r) => r,
+        None => return Ok(false),
+    };
+
+    // 5. So sánh top position — nếu không đổi → đã ở đáy
+    let moved = thumb_after.y != thumb_before.y;
+    if moved {
+        ui_log_info(format!(
+            "[xml_export] Scroll OK: thumb y {} → {}",
+            thumb_before.y, thumb_after.y
+        ));
+    } else {
+        ui_log_info(format!(
+            "[xml_export] Thumb không di chuyển (y={}) — coi như đáy",
+            thumb_before.y
+        ));
+    }
+    Ok(moved)
+}
+
+/// Tìm thumb scrollbar DỌC (vertical) trong form và trả BoundingRectangle.
+///
+/// Note: trong 1 form có thể có NHIỀU element Name="Position" (scrollbar ngang + dọc
+/// mỗi cái có 1 thumb). Ta cần chọn cái DỌC — đặc điểm: height > width (hẹp + cao).
+///
+/// Với ECUS5, thumb dọc từ screenshot: l=2520, t=276, r=2546, b=630/1350
+/// → width ≈ 26, height ≈ 354/1074. Rõ ràng height >> width.
+fn find_vertical_thumb_rect(form: &Locator) -> Option<Rect> {
+    // Có thể có 1-2 element Name="Position" (scrollbar ngang + dọc). Duyệt tất cả,
+    // chọn cái DỌC (height > width) và có height lớn nhất (thumb chính của grid).
+    let all = form.find_all_by_name("Position").ok()?;
+    let mut best: Option<Rect> = None;
+    for el in all.iter() {
+        if let Ok(r) = get_rect(el) {
+            if r.h > r.w {
+                match best.as_ref() {
+                    None => best = Some(r),
+                    Some(b) if r.h > b.h => best = Some(r),
+                    _ => {}
+                }
+            }
+        }
+    }
+    best
 }
 
 // ───────────────────── File-system helpers ─────────────────────

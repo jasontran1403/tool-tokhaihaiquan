@@ -250,6 +250,18 @@ impl Locator {
         Self::get_value(&el)
     }
 
+    /// HANDOFF v6 (Phase #7): tìm TẤT CẢ element matching Name=`name` (descendants).
+    /// Dùng khi có nhiều element cùng tên (vd thumb "Position" của scrollbar ngang+dọc).
+    pub fn find_all_by_name(&self, name: &str) -> Result<Vec<UIElement>> {
+        let cond = self.uia.create_property_condition(
+            UIProperty::Name,
+            uiautomation::variants::Variant::from(name),
+            None,
+        )?;
+        self.form.find_all(TreeScope::Descendants, &cond)
+            .map_err(|e| anyhow!("find_all_by_name('{}') fail: {}", name, e))
+    }
+
     pub fn focus_main(&self) -> Result<()> {
         self.form.set_focus()
             .map_err(|e| anyhow!("Không focus được cửa sổ ECUS5: {}", e))?;
