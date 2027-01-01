@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use crate::automation::locator::{get_rect, Locator, Rect};
 use crate::models::{ui_log, ui_log_info, FlowType, LogLevel};
 use crate::automation::timing::{self, StepKind};
+use crate::automation::ecus::mouse_click_abs;
 
 /// 1 invoice sẽ được export XML.
 #[derive(Debug, Clone)]
@@ -454,16 +455,34 @@ fn click_radio(form: &Locator, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// HANDOFF v6 Phase #9: Click button bằng MOUSE (không UIA Invoke).
+///
+/// Lý do: UIA Invoke trên button mở modal dialog (vd "Export tờ khai..." → popup
+/// "Chọn thư mục") bị BLOCK tới khi modal đóng → timeout với error
+/// "SetWindowsHookEx() succeeded but hooked target is not responding" sau ~60s.
+/// Cùng pattern đã dùng cho "Ghi", "Chọn tập tin..." trong ecus.rs.
 fn click_button(form: &Locator, name: &str) -> Result<()> {
-    form.invoke_name(name)
-        .map_err(|e| anyhow!("Click button '{}' fail: {}", name, e))?;
+    let el = form.find_by_name_exact(name)
+        .map_err(|e| anyhow!("Click button '{}' find fail: {}", name, e))?;
+    let r = get_rect(&el)
+        .map_err(|e| anyhow!("Click button '{}' get_rect fail: {}", name, e))?;
+    let cx = r.x + r.w / 2;
+    let cy = r.y + r.h / 2;
+    ui_log_info(format!("[xml_export] Mouse click button '{}' tại ({},{})", name, cx, cy));
+    mouse_click_abs(cx, cy);
+    thread::sleep(Duration::from_millis(250));
     Ok(())
 }
 
 fn click_button_window(window: &Locator, name: &str) -> Result<()> {
-    window
-        .invoke_name(name)
-        .map_err(|e| anyhow!("Click button '{}' trong window fail: {}", name, e))?;
+    let el = window.find_by_name_exact(name)
+        .map_err(|e| anyhow!("Click button '{}' trong window find fail: {}", name, e))?;
+    let r = get_rect(&el)
+        .map_err(|e| anyhow!("Click button '{}' trong window get_rect fail: {}", name, e))?;
+    let cx = r.x + r.w / 2;
+    let cy = r.y + r.h / 2;
+    ui_log_info(format!("[xml_export] Mouse click button '{}' trong window tại ({},{})", name, cx, cy));
+    mouse_click_abs(cx, cy);
     thread::sleep(Duration::from_millis(250));
     Ok(())
 }
@@ -519,26 +538,76 @@ fn tick_rows_by_stt(
         if ticked.contains(&stt_value) {
             continue; // đã tick ở row trùng trước đó (không nên, nhưng an toàn)
         }
-        // Tick ô "Lựa chọn Row{n}" — InvokePattern toggle checkbox
-        match form.invoke_name(&tick_name) {
-            Ok(_) => {
-                ticked.insert(stt_value.clone());
-                n_ticked += 1;
-                ui_log_info(format!(
-                    "[xml_export] Tick Row{} STT={}",
-                    i, stt_value
-                ));
-                thread::sleep(Duration::from_millis(60)); // để VB6 commit state
+        // HANDOFF v6 Phase #9: Tick checkbox bằng MOUSE CLICK vào rect của cell.
+        //
+        // InvokePattern trên VB6 True DB Grid checkbox KHÔNG toggle thực sự (chỉ set
+        // focus) → cell hiển thị value = "False" dù log báo success. User confirm qua
+        // screenshot: sau Tick Row0 STT=1187, cột 'Lựa chọn' vẫn là "False".
+        //
+        // Mouse click mô phỏng đúng thao tác người dùng: click vào cell → VB6 toggle
+        // value True ↔ False. Check xong verify bằng get_value (nếu sau click value
+        // vẫn không đổi → log warn + skip, nhưng không fail cả job).
+        let ticked_ok = match form.find_by_name_exact(&tick_name) {
+            Ok(el) => {
+                match get_rect(&el) {
+                    Ok(r) => {
+                        let cx = r.x + r.w / 2;
+                        let cy = r.y + r.h / 2;
+                        // Đọc value TRƯỚC click để detect toggle
+                        let before = Locator::get_value(&el).unwrap_or_default();
+                        mouse_click_abs(cx, cy);
+                        thread::sleep(Duration::from_millis(120)); // VB6 commit state
+                        // Verify: đọc value SAU click
+                        let after = Locator::get_value(&el).unwrap_or_default();
+                        let toggled = before.trim() != after.trim();
+                        let is_true = after.trim().eq_ignore_ascii_case("true")
+                            || after.trim() == "1"
+                            || after.trim() == "✓";
+                        if toggled || is_true {
+                            ui_log_info(format!(
+                                "[xml_export] Tick Row{} STT={} (click {},{}) | '{}' → '{}'",
+                                i, stt_value, cx, cy, before, after
+                            ));
+                            true
+                        } else {
+                            // Click nhưng không toggle → thử ValuePattern set "True" fallback
+                            ui_log(LogLevel::Warn, format!(
+                                "[xml_export] Mouse click Row{} không toggle ('{}' → '{}'), \
+                                 thử ValuePattern set True", i, before, after));
+                            if Locator::set_value(&el, "True").is_ok() {
+                                thread::sleep(Duration::from_millis(120));
+                                let after2 = Locator::get_value(&el).unwrap_or_default();
+                                let ok = after2.trim().eq_ignore_ascii_case("true")
+                                    || after2.trim() == "1";
+                                if ok {
+                                    ui_log_info(format!(
+                                        "[xml_export] Tick Row{} STT={} qua ValuePattern fallback",
+                                        i, stt_value));
+                                }
+                                ok
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui_log(LogLevel::Warn, format!(
+                            "[xml_export] Tick Row{} STT={} get_rect fail: {}",
+                            i, stt_value, e));
+                        false
+                    }
+                }
             }
             Err(e) => {
-                ui_log(
-                    LogLevel::Warn,
-                    format!(
-                        "[xml_export] Tick Row{} STT={} fail: {}",
-                        i, stt_value, e
-                    ),
-                );
+                ui_log(LogLevel::Warn, format!(
+                    "[xml_export] Tick Row{} STT={} find '{}' fail: {}",
+                    i, stt_value, tick_name, e));
+                false
             }
+        };
+        if ticked_ok {
+            ticked.insert(stt_value.clone());
+            n_ticked += 1;
         }
     }
     Ok(n_ticked)
