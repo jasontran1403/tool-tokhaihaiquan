@@ -4168,7 +4168,8 @@ const VK_PRIOR: u16 = 0x21;  // Patch 37.19: Page Up
 const VK_A: u16 = 0x41;
 const VK_L: u16 = 0x4C;
 const VK_DELETE: u16 = 0x2E;
-const VK_DOWN: u16 = 0x28;   // Patch 37.53: Arrow Down â€” chá»n item tiáº¿p theo trong dropdown
+const VK_DOWN: u16 = 0x28;  // Arrow Down
+pub const VK_H: u16 = 0x48;  // HANDOFF v6 Phase #1: Alt+H menu He thong
 
 /// Patch 37.10: Block keyboard+mouse input tá»« user khi tool Ä‘ang thao tÃ¡c.
 /// BlockInput(TRUE) cháº·n táº¥t cáº£ physical input (keyboard + mouse) nhÆ°ng KHÃ”NG cháº·n
@@ -4748,4 +4749,9 @@ pub fn run_import_pipeline(
     let result = driver.process_import(&form, data, xlsx_path, start_step, final_action, progress)?;
     Ok(result)
 }
+
+
+
+
+
 
