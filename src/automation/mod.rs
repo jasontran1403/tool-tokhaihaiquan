@@ -20,6 +20,7 @@ pub mod locator;
 pub mod xml_export;
 
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub use xml_export::{
     export_xml_for_job, XmlExportFail, XmlExportItem, XmlExportOk, XmlExportResult,
 };

@@ -242,6 +242,14 @@ impl Locator {
         Self::invoke(&el)
     }
 
+    /// HANDOFF v6 (Phase #1): đọc Value (ValuePattern) của 1 element tìm theo Name.
+    /// Dùng cho DataItem của grid trong window "Export, Import tờ khai" — mỗi row có
+    /// item tên `Số TT Row{n}` với Value = STT tờ khai.
+    pub fn get_value_by_name(&self, name: &str) -> Result<String> {
+        let el = self.find_by_name_exact(name)?;
+        Self::get_value(&el)
+    }
+
     pub fn focus_main(&self) -> Result<()> {
         self.form.set_focus()
             .map_err(|e| anyhow!("Không focus được cửa sổ ECUS5: {}", e))?;

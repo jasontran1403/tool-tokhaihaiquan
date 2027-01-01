@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::automation::dialog;
 use crate::automation::locator::Locator;
 use crate::models::{ui_log, ui_log_info, FlowType, LogLevel};
 use crate::automation::timing::{self, StepKind};
@@ -408,7 +407,7 @@ fn wait_for_window(title: &str, timeout: Duration) -> Result<()> {
 
 /// Maximize form con (button 'Maximize' trong title bar — Name="Maximize")
 fn maximize_form(form: &Locator) -> Result<()> {
-    if let Err(e) = form.invoke_button_by_name("Maximize") {
+    if let Err(e) = form.invoke_name("Maximize") {
         ui_log(
             LogLevel::Warn,
             format!("[xml_export] Click Maximize fail (form có thể đã max): {}", e),
@@ -427,14 +426,14 @@ fn click_radio(form: &Locator, name: &str) -> Result<()> {
 }
 
 fn click_button(form: &Locator, name: &str) -> Result<()> {
-    form.invoke_button_by_name(name)
+    form.invoke_name(name)
         .map_err(|e| anyhow!("Click button '{}' fail: {}", name, e))?;
     Ok(())
 }
 
 fn click_button_window(window: &Locator, name: &str) -> Result<()> {
     window
-        .invoke_button_by_name(name)
+        .invoke_name(name)
         .map_err(|e| anyhow!("Click button '{}' trong window fail: {}", name, e))?;
     thread::sleep(Duration::from_millis(250));
     Ok(())
@@ -442,12 +441,12 @@ fn click_button_window(window: &Locator, name: &str) -> Result<()> {
 
 fn close_form(form: &Locator) -> Result<()> {
     // Thử button "Đóng" ở footer trước
-    if form.invoke_button_by_name("Đóng").is_ok() {
+    if form.invoke_name("Đóng").is_ok() {
         thread::sleep(Duration::from_millis(200));
         return Ok(());
     }
     // Fallback: Close của title bar
-    form.invoke_button_by_name("Close")?;
+    form.invoke_name("Close")?;
     Ok(())
 }
 
