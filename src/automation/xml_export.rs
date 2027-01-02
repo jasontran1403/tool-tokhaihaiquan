@@ -221,17 +221,24 @@ fn run_one_flow(
     // ECUS5 reload grid từ DB — thời gian biến thiên theo số tờ khai (vài trăm ms → 2s).
     // Poll tới khi Row0 visible (hoặc timeout 2.5s), giảm overhead ~500ms khi grid reload nhanh.
     let t_reload = Instant::now();
-    form.invalidate_snapshot_full(); // snapshot cũ stale sau radio change
-    let reload_deadline = Instant::now() + Duration::from_millis(2500);
+    // Phase #11: Poll NHẸ bằng exists_by_name_live (find_first 1 element, short-circuit)
+    // thay vì invalidate_snapshot_full()+find_by_name_exact() — vốn build lại FULL
+    // snapshot (find_all Descendants) MỖI vòng lặp ~3-4s (đó là lý do log cũ reload
+    // 5592ms dù deadline 2500ms: 1 vòng build đã vượt deadline). Deadline nới lên 3.5s
+    // vì giờ mỗi poll rẻ; poll interval 60ms.
+    let reload_deadline = Instant::now() + Duration::from_millis(3500);
     let mut reload_ok = false;
     while Instant::now() < reload_deadline {
-        thread::sleep(Duration::from_millis(80));
-        form.invalidate_snapshot_full();
-        if form.find_by_name_exact("Số TT Row0").is_ok() {
+        if form.exists_by_name_live("Số TT Row0") {
             reload_ok = true;
             break;
         }
+        thread::sleep(Duration::from_millis(60));
     }
+    // Build snapshot ĐÚNG 1 LẦN sau khi grid đã sẵn sàng → tick loop (page 0) dùng lại
+    // thay vì rebuild thừa thêm 1 lần nữa.
+    form.invalidate_snapshot_full();
+    let _ = form.find_by_name_exact("Số TT Row0");
     let reload_ms = t_reload.elapsed().as_millis();
     timing::record_step("xml.radio_reload", radio_name, StepKind::Wait,
         reload_ms, reload_ok,
@@ -266,7 +273,11 @@ fn run_one_flow(
     let mut total_found = 0usize;
     let t_tick_loop = Instant::now();
     loop {
-        form.invalidate_snapshot_full(); // force re-scan sau scroll (snapshot stale)
+        // Phase #11: page 0 dùng lại snapshot vừa warm ở radio_reload (tránh rebuild
+        // thừa ~3-4s). page>=1 vừa scroll → snapshot stale → mới cần invalidate.
+        if page > 0 {
+            form.invalidate_snapshot_full();
+        }
         let found = tick_rows_by_stt(form, &stts_wanted, &mut ticked)?;
         total_found += found;
         ui_log_info(format!(
@@ -292,9 +303,9 @@ fn run_one_flow(
                 flow));
             break;
         }
-        // Phase #10: scroll_grid_page_down đã có sleep 300ms sau Page down + detect
-        // thumb movement → 400ms bổ sung là dư. Chỉ cần invalidate snapshot.
-        form.invalidate_snapshot_full();
+        // Phase #11: invalidate snapshot được xử lý ở ĐẦU vòng lặp (khi page>0) —
+        // không invalidate lại ở đây để tránh gọi 2 lần (scroll_grid_page_down cũng
+        // đã sleep 300ms + detect thumb movement nên grid đã render xong).
     }
     let tick_loop_ms = t_tick_loop.elapsed().as_millis();
     timing::record_step("xml.tick_loop", radio_name, StepKind::Full,
@@ -342,21 +353,16 @@ fn run_one_flow(
     click_button(form, "Export tờ khai...")?;
 
     // Popup 1: "Chọn thư mục" — click "Chọn"
-    wait_for_window("Chọn thư mục", Duration::from_secs(8))?;
-    let dlg_choose = Locator::attach("Chọn thư mục")
-        .map_err(|e| anyhow!("Không attach được dialog 'Chọn thư mục': {}", e))?;
+    // Phase #11: gộp wait + attach (trước đây quét 2 lần) + quét top-level (rẻ).
+    let dlg_choose = wait_and_attach_dialog("Chọn thư mục", Duration::from_secs(8))?;
     click_button_window(&dlg_choose, "Chọn")?;
 
     // Popup 2: "Thông báo" — "Kết quả Thực Hiện" — click "Đóng"
-    wait_for_window("Thông báo", Duration::from_secs(15))?;
-    let dlg_ketqua = Locator::attach("Thông báo")
-        .map_err(|e| anyhow!("Không attach được dialog 'Thông báo' (Kết quả): {}", e))?;
+    let dlg_ketqua = wait_and_attach_dialog("Thông báo", Duration::from_secs(15))?;
     click_button_window(&dlg_ketqua, "Đóng")?;
 
     // Popup 3: "Thông báo" — "Đã Export... Bạn có muốn mở thư mục..." — click "No"
-    wait_for_window("Thông báo", Duration::from_secs(8))?;
-    let dlg_open = Locator::attach("Thông báo")
-        .map_err(|e| anyhow!("Không attach được dialog 'Thông báo' (mở folder): {}", e))?;
+    let dlg_open = wait_and_attach_dialog("Thông báo", Duration::from_secs(8))?;
     click_button_window(&dlg_open, "No")?;
     let popups_ms = t_popups.elapsed().as_millis();
     timing::record_step("xml.popups_flow", "Export+3popups", StepKind::Full,
@@ -497,24 +503,29 @@ fn attach_with_retry(title: &str, timeout: Duration) -> Result<Locator> {
     ))
 }
 
-fn wait_for_window(title: &str, timeout: Duration) -> Result<()> {
+/// Phase #11: Gộp wait + attach dialog thành 1 bước.
+///
+/// Trước đây `wait_for_window()` poll `Locator::attach()` chỉ để kiểm tra tồn tại,
+/// RỒI gọi `Locator::attach()` lần nữa để lấy handle → quét UIA 2 lần (mỗi lần
+/// ~1.5-2s vì attach cũ quét descendants của main window khổng lồ). Đồng thời mỗi
+/// vòng poll tạo 1 `UIAutomation` mới + sleep 80ms → dialog đã hiện vẫn bị phát hiện
+/// chậm 5-7s (đúng "thời gian chết" user mô tả).
+///
+/// Giờ dùng `Locator::wait_and_attach_toplevel` — quét top-level windows (rẻ), dùng
+/// lại 1 UIAutomation qua poll, trả luôn Locator. Vẫn ghi timing "xml.wait_window"
+/// để log Phase #10 giữ nguyên format (27 step prefix xml.*).
+fn wait_and_attach_dialog(title: &str, timeout: Duration) -> Result<Locator> {
     let t0 = Instant::now();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if Locator::attach(title).is_ok() {
-            timing::record_step("xml.wait_window", title, StepKind::Wait,
-                t0.elapsed().as_millis(), true, "");
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(80)); // Phase #10: 150→80ms
-    }
-    timing::record_step("xml.wait_window", title, StepKind::Wait,
-        t0.elapsed().as_millis(), false, "timeout");
-    Err(anyhow!(
-        "Timeout {}s chờ window '{}'",
-        timeout.as_secs(),
-        title
-    ))
+    let r = Locator::wait_and_attach_toplevel(title, timeout);
+    timing::record_step(
+        "xml.wait_window",
+        title,
+        StepKind::Wait,
+        t0.elapsed().as_millis(),
+        r.is_ok(),
+        if r.is_ok() { "toplevel" } else { "timeout" },
+    );
+    r.map_err(|e| anyhow!("Không attach được dialog '{}': {}", title, e))
 }
 
 /// Maximize form con (button 'Maximize' trong title bar — Name="Maximize")
@@ -627,26 +638,32 @@ fn tick_rows_by_stt(
     ticked: &mut HashSet<String>,
 ) -> Result<usize> {
     let mut n_ticked = 0;
-    // ECUS5 mỗi khi refresh có thể đổi index; duyệt 0..N_MAX và ignore row không tồn tại.
-    const N_MAX_ROWS: usize = 500;
-    for i in 0..N_MAX_ROWS {
+    // Phase #11: Lấy CHÍNH XÁC các row index tồn tại từ snapshot (đã warm ở
+    // radio_reload / đầu vòng tick) thay vì probe 0..500 rồi ăn 1 lần find_first
+    // not-found (full tree traversal ~1-2s) ở row cuối+1. Name pattern "Số TT Row12"
+    // → parse ra 12.
+    let mut row_idxs: Vec<usize> = form
+        .names_with_prefix_snapshot("Số TT Row")
+        .iter()
+        .filter_map(|n| n.trim_start_matches("Số TT Row").trim().parse::<usize>().ok())
+        .collect();
+    row_idxs.sort_unstable();
+    row_idxs.dedup();
+    if row_idxs.is_empty() {
+        ui_log(
+            LogLevel::Warn,
+            "[xml_export] Grid trống — không có row nào để tick".to_string(),
+        );
+        return Ok(0);
+    }
+    for i in row_idxs {
         let stt_name = format!("Số TT Row{}", i);
         let tick_name = format!("Lựa chọn Row{}", i);
 
         // Đọc STT — Name="Số TT Row{n}" là DataItem có ValuePattern
         let stt_value = match form.get_value_by_name(&stt_name) {
             Ok(v) => v.trim().to_string(),
-            Err(_) => {
-                // Row không tồn tại → out of range → break (các row sau cũng không có)
-                // Nhưng chỉ break nếu đã gặp ít nhất 1 row; nếu Row0 chưa có = grid rỗng.
-                if i == 0 {
-                    ui_log(
-                        LogLevel::Warn,
-                        "[xml_export] Grid trống — không có row nào để tick".to_string(),
-                    );
-                }
-                break;
-            }
+            Err(_) => continue, // row biến mất giữa chừng → bỏ qua
         };
         if stt_value.is_empty() {
             continue;

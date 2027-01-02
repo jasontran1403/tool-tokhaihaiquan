@@ -1186,6 +1186,28 @@ impl ToKhaiApp {
         });
     }
 
+    /// Phase: tìm invoice đủ điều kiện đối chiếu nháp (status=Done) LIỀN trước/sau `cur_id`
+    /// trong danh sách ĐANG HIỂN THỊ (cùng thứ tự bảng). dir=-1 prev, +1 next. None nếu đã ở
+    /// đầu/cuối hoặc chỉ có 1 (không wrap để tránh nhảy bất ngờ). Dùng cho phím ← / → trong modal.
+    pub fn reconcile_draft_neighbor(
+        &self,
+        cur_id: i64,
+        dir: i32,
+    ) -> Option<(i64, String, crate::models::FlowType)> {
+        let rows: Vec<crate::models::InvoiceRow> = self
+            .filtered_rows_cloned()
+            .into_iter()
+            .filter(|r| r.status == crate::models::InvoiceStatus::Done)
+            .collect();
+        let cur = rows.iter().position(|r| r.id == cur_id)?;
+        let target = cur as i32 + dir;
+        if target < 0 || target >= rows.len() as i32 {
+            return None;
+        }
+        let r = &rows[target as usize];
+        Some((r.id, r.invoice_no.clone(), r.flow))
+    }
+
     /// Phase #22: USER đánh dấu kết quả đối chiếu tờ khai nháp → lưu DB + cập nhật UI.
     pub fn action_mark_tokhai_reconcile(&mut self, invoice_no: &str, status: Option<&str>) {
         let Some(auth) = self.auth.clone() else { return; };

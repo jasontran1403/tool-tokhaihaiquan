@@ -262,6 +262,104 @@ impl Locator {
             .map_err(|e| anyhow!("find_all_by_name('{}') fail: {}", name, e))
     }
 
+    /// Phase #11: Kiểm tra nhanh 1 element theo Name có tồn tại hay chưa — KHÔNG build
+    /// snapshot. Dùng cho poll chờ grid reload sau khi đổi radio: find_first 1 element
+    /// (UIA short-circuit ngay khi thấy match đầu tiên) rẻ hơn NHIỀU so với
+    /// `invalidate_snapshot_full()` + `find_by_name_exact()` — vốn build lại full
+    /// snapshot (find_all Descendants toàn form) ở MỖI vòng poll (~3-4s/lần).
+    pub fn exists_by_name_live(&self, name: &str) -> bool {
+        let cond = match self.uia.create_property_condition(
+            UIProperty::Name,
+            uiautomation::variants::Variant::from(name),
+            None,
+        ) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        self.form.find_first(TreeScope::Descendants, &cond).is_ok()
+    }
+
+    /// Phase #11: Liệt kê mọi Name trong snapshot HIỆN TẠI bắt đầu bằng `prefix`.
+    /// Dùng để biết grid đang có đúng những row index nào (vd "Số TT Row0".."Số TT
+    /// Row12") → tick loop chỉ probe các row tồn tại, tránh 1 lần `find_first`
+    /// not-found (full tree traversal ~1-2s) khi probe tới row cuối+1.
+    /// Yêu cầu snapshot đã/đang build (ensure_snapshot gọi bên trong).
+    pub fn names_with_prefix_snapshot(&self, prefix: &str) -> Vec<String> {
+        if self.ensure_snapshot().is_err() {
+            return Vec::new();
+        }
+        match self.snapshot.borrow().as_ref() {
+            Some(s) => {
+                let mut v: Vec<String> = s
+                    .named
+                    .iter()
+                    .map(|(n, _, _)| n)
+                    .filter(|n| n.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Phase #11: Chờ + attach 1 dialog TOP-LEVEL (message box / shell folder dialog)
+    /// trong 1 bước — thay cho cặp `wait_for_window()` rồi `Locator::attach()` (quét 2
+    /// lần) ở xml_export.
+    ///
+    /// Khác `attach()`: KHÔNG quét descendants của main ECUS window (form Export +
+    /// grid vài trăm row → mỗi lần quét ~1.5-2s, khiến dialog đã hiện vẫn bị phát hiện
+    /// chậm 5-7s). Dialog của ECUS ("Chọn thư mục", "Thông báo") là top-level window
+    /// (child của desktop root) nên quét `root.children` (ControlType=Window) rẻ hơn
+    /// nhiều. Dùng lại 1 `UIAutomation` qua toàn bộ poll. Match kiểu CONTAINS + trim
+    /// để chịu được leading space (vd ' Thông báo').
+    ///
+    /// Fallback an toàn: khi đã quá nửa timeout mà top-level chưa thấy → thử `attach()`
+    /// theo descendant (hành vi cũ) 1 lần, phòng cây UIA máy user đặt dialog làm
+    /// descendant của main window.
+    pub fn wait_and_attach_toplevel(title: &str, timeout: Duration) -> Result<Self> {
+        let start = std::time::Instant::now();
+        let deadline = start + timeout;
+        let half = timeout / 2;
+        let uia = UIAutomation::new()?;
+        let root = uia.get_root_element()?;
+        let cond_win = uia.create_property_condition(
+            UIProperty::ControlType,
+            uiautomation::variants::Variant::from(ControlType::Window as i32),
+            None,
+        )?;
+        let mut tried_deep = false;
+        loop {
+            // Fast path: top-level windows (children của desktop root).
+            if let Ok(list) = root.find_all(TreeScope::Children, &cond_win) {
+                for w in list {
+                    if let Ok(name) = w.get_name() {
+                        if name.trim().contains(title) {
+                            return Ok(Self::new(uia, w));
+                        }
+                    }
+                }
+            }
+            // Fallback sâu 1 lần khi quá nửa timeout (phòng dialog là descendant).
+            if !tried_deep && start.elapsed() >= half {
+                tried_deep = true;
+                if let Ok(loc) = Self::attach(title) {
+                    return Ok(loc);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "Timeout {}s chờ dialog top-level '{}'",
+                    timeout.as_secs(),
+                    title
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     pub fn focus_main(&self) -> Result<()> {
         self.form.set_focus()
             .map_err(|e| anyhow!("Không focus được cửa sổ ECUS5: {}", e))?;

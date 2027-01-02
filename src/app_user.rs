@@ -959,6 +959,25 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
 
     let mut want_page: Option<(String, i32)> = None;
     let mut close_clicked = false;
+
+    // Phím tắt trong modal đối chiếu:
+    //  - ESC: đóng bảng đối chiếu (cả đối chiếu nháp lẫn đối chiếu click folder).
+    //  - ← / →: chỉ ở chế độ nháp → chuyển đối chiếu nháp trước/sau.
+    let (key_esc, key_left, key_right) = ctx.input(|i| {
+        (
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::ArrowLeft),
+            i.key_pressed(egui::Key::ArrowRight),
+        )
+    });
+    let nav_cur_id = st.invoice_id;
+    let nav_is_draft = st.draft_mode;
+    let mut nav_dir: i32 = 0;
+    if nav_is_draft {
+        if key_left { nav_dir = -1; }
+        else if key_right { nav_dir = 1; }
+    }
+    if key_esc { close_clicked = true; }
     // Phase #22: hành động đánh dấu đối chiếu (Some(Some("correct"/"incorrect")) hoặc Some(None) = bỏ).
     let mut mark_action: Option<Option<String>> = None;
     let recon_inv_no = st.invoice_no.clone();
@@ -1501,6 +1520,18 @@ fn render_reconcile_modal(app: &mut ToKhaiApp, ctx: &egui::Context) {
         });
 
     if close_clicked { open = false; }
+
+    // Điều hướng ← / → sang đối chiếu nháp trước/sau: mở dialog mới (thay st cũ). st cũ bị drop.
+    if open && nav_dir != 0 && nav_is_draft {
+        if let Some((id, no, flow)) = app.reconcile_draft_neighbor(nav_cur_id, nav_dir) {
+            if id != nav_cur_id {
+                drop(st); // giải phóng texture của dialog hiện tại
+                app.open_reconcile_draft(id, &no, flow);
+                ctx.request_repaint();
+                return;
+            }
+        }
+    }
 
     if open {
         if want_page.is_none() {
