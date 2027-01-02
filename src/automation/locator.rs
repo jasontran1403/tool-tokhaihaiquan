@@ -218,6 +218,41 @@ impl Locator {
         Ok(Self::new(uia, form))
     }
 
+    /// Phase #12: attach 1 DIALOG của ECUS ("Chọn thư mục" / "Thông báo") NHANH.
+    ///
+    /// Khác `attach()` (dùng find_descendant_window_contains → find_all mọi Window rồi
+    /// get_name TỪNG cái): ở đây `find_first(Descendants, Name==t AND ControlType=Window)`
+    /// để UIA KHỚP NỘI BỘ + short-circuit ngay khi thấy → không round-trip get_name từng
+    /// cửa sổ. Thử biến thể leading space (' Thông báo'). Quét trong CÂY ECUS (không phải
+    /// cả desktop) nên không đụng cửa sổ lạ/treo. Miss hết → fallback contains-scan cũ.
+    pub fn attach_dialog(title: &str) -> Result<Self> {
+        let uia = UIAutomation::new()?;
+        let root = uia.get_root_element()?;
+        let main_window = find_child_window_contains(&uia, &root, "ECUS5")
+            .ok_or_else(|| anyhow!("Không tìm thấy cửa sổ ECUS5 — đã mở chưa?"))?;
+        for t in [title.to_string(), format!(" {}", title)] {
+            let cond_name = uia.create_property_condition(
+                UIProperty::Name,
+                uiautomation::variants::Variant::from(t.as_str()),
+                None,
+            )?;
+            let cond_type = uia.create_property_condition(
+                UIProperty::ControlType,
+                uiautomation::variants::Variant::from(ControlType::Window as i32),
+                None,
+            )?;
+            if let Ok(cond) = uia.create_and_condition(cond_name, cond_type) {
+                if let Ok(el) = main_window.find_first(TreeScope::Descendants, &cond) {
+                    return Ok(Self::new(uia, el));
+                }
+            }
+        }
+        // Fallback: contains-scan (chịu mọi biến thể tên, vd ký tự lạ ngoài leading space).
+        let form = find_descendant_window_contains(&uia, &main_window, title)
+            .ok_or_else(|| anyhow!("Không tìm thấy dialog '{}'", title))?;
+        Ok(Self::new(uia, form))
+    }
+
     pub fn attach_main_only() -> Result<Self> {
         let uia = UIAutomation::new()?;
         let root = uia.get_root_element()?;
@@ -302,61 +337,6 @@ impl Locator {
                 v
             }
             None => Vec::new(),
-        }
-    }
-
-    /// Phase #11: Chờ + attach 1 dialog TOP-LEVEL (message box / shell folder dialog)
-    /// trong 1 bước — thay cho cặp `wait_for_window()` rồi `Locator::attach()` (quét 2
-    /// lần) ở xml_export.
-    ///
-    /// Khác `attach()`: KHÔNG quét descendants của main ECUS window (form Export +
-    /// grid vài trăm row → mỗi lần quét ~1.5-2s, khiến dialog đã hiện vẫn bị phát hiện
-    /// chậm 5-7s). Dialog của ECUS ("Chọn thư mục", "Thông báo") là top-level window
-    /// (child của desktop root) nên quét `root.children` (ControlType=Window) rẻ hơn
-    /// nhiều. Dùng lại 1 `UIAutomation` qua toàn bộ poll. Match kiểu CONTAINS + trim
-    /// để chịu được leading space (vd ' Thông báo').
-    ///
-    /// Fallback an toàn: khi đã quá nửa timeout mà top-level chưa thấy → thử `attach()`
-    /// theo descendant (hành vi cũ) 1 lần, phòng cây UIA máy user đặt dialog làm
-    /// descendant của main window.
-    pub fn wait_and_attach_toplevel(title: &str, timeout: Duration) -> Result<Self> {
-        let start = std::time::Instant::now();
-        let deadline = start + timeout;
-        let half = timeout / 2;
-        let uia = UIAutomation::new()?;
-        let root = uia.get_root_element()?;
-        let cond_win = uia.create_property_condition(
-            UIProperty::ControlType,
-            uiautomation::variants::Variant::from(ControlType::Window as i32),
-            None,
-        )?;
-        let mut tried_deep = false;
-        loop {
-            // Fast path: top-level windows (children của desktop root).
-            if let Ok(list) = root.find_all(TreeScope::Children, &cond_win) {
-                for w in list {
-                    if let Ok(name) = w.get_name() {
-                        if name.trim().contains(title) {
-                            return Ok(Self::new(uia, w));
-                        }
-                    }
-                }
-            }
-            // Fallback sâu 1 lần khi quá nửa timeout (phòng dialog là descendant).
-            if !tried_deep && start.elapsed() >= half {
-                tried_deep = true;
-                if let Ok(loc) = Self::attach(title) {
-                    return Ok(loc);
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "Timeout {}s chờ dialog top-level '{}'",
-                    timeout.as_secs(),
-                    title
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(40));
         }
     }
 

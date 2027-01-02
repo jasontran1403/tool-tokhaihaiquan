@@ -503,29 +503,33 @@ fn attach_with_retry(title: &str, timeout: Duration) -> Result<Locator> {
     ))
 }
 
-/// Phase #11: Gộp wait + attach dialog thành 1 bước.
+/// Phase #12: Dò + attach dialog (gộp wait + attach 1 lần).
 ///
-/// Trước đây `wait_for_window()` poll `Locator::attach()` chỉ để kiểm tra tồn tại,
-/// RỒI gọi `Locator::attach()` lần nữa để lấy handle → quét UIA 2 lần (mỗi lần
-/// ~1.5-2s vì attach cũ quét descendants của main window khổng lồ). Đồng thời mỗi
-/// vòng poll tạo 1 `UIAutomation` mới + sleep 80ms → dialog đã hiện vẫn bị phát hiện
-/// chậm 5-7s (đúng "thời gian chết" user mô tả).
+/// BÀI HỌC Phase #11: đổi sang quét TOP-LEVEL (root.children của desktop) + get_name từng
+/// cửa sổ → chậm và NGUY HIỂM: get_name trên 1 cửa sổ lạ/treo của máy (browser, IDE…) có
+/// thể BLOCK cả phút → bước "click No" chờ >60s. Quay lại quét trong CÂY ECUS
+/// (`Locator::attach` → find_descendant_window_contains) — chỉ duyệt vài cửa sổ con của
+/// ECUS (dialog của chính nó), responsive, không treo.
 ///
-/// Giờ dùng `Locator::wait_and_attach_toplevel` — quét top-level windows (rẻ), dùng
-/// lại 1 UIAutomation qua poll, trả luôn Locator. Vẫn ghi timing "xml.wait_window"
-/// để log Phase #10 giữ nguyên format (27 step prefix xml.*).
+/// Tối ưu giữ lại: GỘP wait + attach (poll `Locator::attach` trả LUÔN Locator khi thấy →
+/// 1 lần quét/poll thay vì 2 như bản gốc). Poll 120ms. Ghi timing "xml.wait_window" như cũ.
 fn wait_and_attach_dialog(title: &str, timeout: Duration) -> Result<Locator> {
     let t0 = Instant::now();
-    let r = Locator::wait_and_attach_toplevel(title, timeout);
-    timing::record_step(
-        "xml.wait_window",
-        title,
-        StepKind::Wait,
-        t0.elapsed().as_millis(),
-        r.is_ok(),
-        if r.is_ok() { "toplevel" } else { "timeout" },
-    );
-    r.map_err(|e| anyhow!("Không attach được dialog '{}': {}", title, e))
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(loc) = Locator::attach_dialog(title) {
+            timing::record_step("xml.wait_window", title, StepKind::Wait,
+                t0.elapsed().as_millis(), true, "attach");
+            return Ok(loc);
+        }
+        if Instant::now() >= deadline {
+            timing::record_step("xml.wait_window", title, StepKind::Wait,
+                t0.elapsed().as_millis(), false, "timeout");
+            return Err(anyhow!(
+                "Không attach được dialog '{}' trong {}s", title, timeout.as_secs()));
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
 }
 
 /// Maximize form con (button 'Maximize' trong title bar — Name="Maximize")
