@@ -70,7 +70,7 @@ const WINDOW_TITLE: &str = "Export, Import tờ khai";
 
 /// Timeout poll file XML sau khi nhấn Export (ECUS ghi file có thể mất 1-5s cho 1 tờ).
 const XML_FILE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const XML_FILE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const XML_FILE_POLL_INTERVAL: Duration = Duration::from_millis(200); // Phase #10: 500→200ms
 
 /// Pattern tên file ECUS5 sinh ra sau Export: `ECUS5VNACCS2018_ToKhai__STT<stt>.xml`
 fn xml_file_name_for_stt(stt: &str) -> String {
@@ -112,6 +112,9 @@ pub fn export_xml_for_job(
     progress("XML: mở form Export/Import", 0.0);
     let form = open_export_import_window(main_window)?;
     maximize_form(&form)?;
+    // Phase #10: Prewarm snapshot NGAY sau maximize — tránh 3-4s lag ở find_by_name_exact
+    // đầu tiên khi tick Row0. Snapshot build đồng bộ ở đây rồi cache in-memory của Locator.
+    prewarm_form_snapshot(&form);
 
     // Chụp snapshot file đã có TRƯỚC khi export để loại trừ file cũ
     let files_before: HashSet<PathBuf> = scan_xml_files(export_folder_default)?;
@@ -120,6 +123,7 @@ pub fn export_xml_for_job(
     if !xk.is_empty() {
         let tag = format!("XK ({} tờ)", xk.len());
         progress(&format!("XML: bắt đầu {}", tag), 10.0);
+        let t_xk = Instant::now();
         let r_xk = run_one_flow(
             &form,
             FlowType::Export,
@@ -130,6 +134,10 @@ pub fn export_xml_for_job(
             0.10,
             0.50,
         )?;
+        let xk_ms = t_xk.elapsed().as_millis();
+        timing::record_step("xml.flow", "EXPORT", StepKind::Full, xk_ms, true,
+            &format!("items={} ok={} fail={}", xk.len(), r_xk.succeeded.len(), r_xk.failed.len()));
+        ui_log_info(format!("[xml_export] Flow XK xong trong {}ms", xk_ms));
         result.succeeded.extend(r_xk.succeeded);
         result.failed.extend(r_xk.failed);
     }
@@ -138,8 +146,8 @@ pub fn export_xml_for_job(
     if !nk.is_empty() {
         let tag = format!("NK ({} tờ)", nk.len());
         progress(&format!("XML: bắt đầu {}", tag), 50.0);
-        // Refresh files_before (đã bao gồm file XK vừa tạo)
         let files_after_xk: HashSet<PathBuf> = scan_xml_files(export_folder_default)?;
+        let t_nk = Instant::now();
         let r_nk = run_one_flow(
             &form,
             FlowType::Import,
@@ -150,6 +158,10 @@ pub fn export_xml_for_job(
             0.50,
             0.95,
         )?;
+        let nk_ms = t_nk.elapsed().as_millis();
+        timing::record_step("xml.flow", "IMPORT", StepKind::Full, nk_ms, true,
+            &format!("items={} ok={} fail={}", nk.len(), r_nk.succeeded.len(), r_nk.failed.len()));
+        ui_log_info(format!("[xml_export] Flow NK xong trong {}ms", nk_ms));
         result.succeeded.extend(r_nk.succeeded);
         result.failed.extend(r_nk.failed);
     }
@@ -205,10 +217,33 @@ fn run_one_flow(
         lerp(pct_start, pct_end, 0.05),
     );
     click_radio(form, radio_name)?;
-    // Đợi grid reload sau khi đổi radio (ECUS5 reload từ DB).
-    thread::sleep(Duration::from_millis(800));
-    // Refresh snapshot sau reload
-    form.invalidate_snapshot_full();
+    // Phase #10: Thay sleep(800) cứng bằng POLL chờ Row0 xuất hiện.
+    // ECUS5 reload grid từ DB — thời gian biến thiên theo số tờ khai (vài trăm ms → 2s).
+    // Poll tới khi Row0 visible (hoặc timeout 2.5s), giảm overhead ~500ms khi grid reload nhanh.
+    let t_reload = Instant::now();
+    form.invalidate_snapshot_full(); // snapshot cũ stale sau radio change
+    let reload_deadline = Instant::now() + Duration::from_millis(2500);
+    let mut reload_ok = false;
+    while Instant::now() < reload_deadline {
+        thread::sleep(Duration::from_millis(80));
+        form.invalidate_snapshot_full();
+        if form.find_by_name_exact("Số TT Row0").is_ok() {
+            reload_ok = true;
+            break;
+        }
+    }
+    let reload_ms = t_reload.elapsed().as_millis();
+    timing::record_step("xml.radio_reload", radio_name, StepKind::Wait,
+        reload_ms, reload_ok,
+        &format!("poll Row0 visible={}", reload_ok));
+    if !reload_ok {
+        ui_log(LogLevel::Warn, format!(
+            "[xml_export/{:?}] Sau radio '{}' không thấy Row0 sau 2.5s — có thể grid trống",
+            flow, radio_name));
+    } else {
+        ui_log_info(format!(
+            "[xml_export/{:?}] Grid reload xong ({}ms) sau click radio", flow, reload_ms));
+    }
 
     // Tick từng row có STT trùng
     let stts_wanted: HashSet<String> = items
@@ -229,6 +264,7 @@ fn run_one_flow(
     const MAX_PAGES: usize = 50; // 50 page × ~30 rows = 1500 invoice — quá đủ
     let mut page = 0usize;
     let mut total_found = 0usize;
+    let t_tick_loop = Instant::now();
     loop {
         form.invalidate_snapshot_full(); // force re-scan sau scroll (snapshot stale)
         let found = tick_rows_by_stt(form, &stts_wanted, &mut ticked)?;
@@ -256,9 +292,17 @@ fn run_one_flow(
                 flow));
             break;
         }
-        // Đợi ECUS5 reload rows sau scroll
-        thread::sleep(Duration::from_millis(400));
+        // Phase #10: scroll_grid_page_down đã có sleep 300ms sau Page down + detect
+        // thumb movement → 400ms bổ sung là dư. Chỉ cần invalidate snapshot.
+        form.invalidate_snapshot_full();
     }
+    let tick_loop_ms = t_tick_loop.elapsed().as_millis();
+    timing::record_step("xml.tick_loop", radio_name, StepKind::Full,
+        tick_loop_ms, true,
+        &format!("pages={} ticked={}/{}", page + 1, ticked.len(), stts_wanted.len()));
+    ui_log_info(format!(
+        "[xml_export/{:?}] Tick loop xong trong {}ms ({} pages, {}/{} STT)",
+        flow, tick_loop_ms, page + 1, ticked.len(), stts_wanted.len()));
     let _ = total_found;
 
     // Những STT không tìm thấy → fail, ghi lý do
@@ -294,6 +338,7 @@ fn run_one_flow(
         &format!("XML: click 'Export tờ khai...' ({} STT)", ticked.len()),
         lerp(pct_start, pct_end, 0.40),
     );
+    let t_popups = Instant::now();
     click_button(form, "Export tờ khai...")?;
 
     // Popup 1: "Chọn thư mục" — click "Chọn"
@@ -313,18 +358,27 @@ fn run_one_flow(
     let dlg_open = Locator::attach("Thông báo")
         .map_err(|e| anyhow!("Không attach được dialog 'Thông báo' (mở folder): {}", e))?;
     click_button_window(&dlg_open, "No")?;
+    let popups_ms = t_popups.elapsed().as_millis();
+    timing::record_step("xml.popups_flow", "Export+3popups", StepKind::Full,
+        popups_ms, true, &format!("{} STT", ticked.len()));
+    ui_log_info(format!(
+        "[xml_export/{:?}] Popup flow xong trong {}ms ({} STT)", flow, popups_ms, ticked.len()));
 
     // Poll folder — chờ file XML mới xuất hiện (tạo ra sau files_before)
     progress(
         &format!("XML: chờ file XML mới xuất hiện trong {}", export_folder.display()),
         lerp(pct_start, pct_end, 0.70),
     );
+    let t_files = Instant::now();
     let new_files = wait_for_new_files(
         export_folder,
         files_before,
         ticked.len(),
         XML_FILE_WAIT_TIMEOUT,
     )?;
+    let files_ms = t_files.elapsed().as_millis();
+    timing::record_step("xml.wait_files", "XML.new_files", StepKind::Wait,
+        files_ms, true, &format!("expected={} got={}", ticked.len(), new_files.len()));
 
     // Map STT → invoice_no
     let stt_to_inv: HashMap<String, &XmlExportItem> = items
@@ -381,24 +435,47 @@ fn run_one_flow(
 // ───────────────────── UIA helpers ─────────────────────
 
 /// Mở menu Hệ thống → 17. Export, import dữ liệu → 2. Export, import dữ liệu CX
+///
+/// Phase #10: giảm sleep cứng + thêm timing chi tiết cho mỗi bước.
 fn open_export_import_window(main_window: &Locator) -> Result<Locator> {
+    let t_total = Instant::now();
     ui_log_info("[xml_export] Mở menu Hệ thống → 17. Export, import dữ liệu → 2. CX");
-    // Menu "Hệ thống" có AccessKey Alt+h theo Accessibility Insights
-    main_window.focus_main()?;
-    thread::sleep(Duration::from_millis(80));
-    // Alt+H
-    crate::automation::ecus::send_alt_combo(crate::automation::ecus::VK_H)?;
-    thread::sleep(Duration::from_millis(250));
-    // Click menu item 17
-    main_window.invoke_name(MENU_PARENT)?;
-    thread::sleep(Duration::from_millis(300));
-    // Click submenu item 2 CX
-    main_window.invoke_name(MENU_ITEM_CX)?;
-    thread::sleep(Duration::from_millis(500));
 
-    // Attach form con
+    let t_focus = Instant::now();
+    main_window.focus_main()?;
+    thread::sleep(Duration::from_millis(50)); // Phase #10: 80→50ms
+    timing::record_step("xml.open_window", "Main.focus", StepKind::Action,
+        t_focus.elapsed().as_millis(), true, "");
+
+    let t_alth = Instant::now();
+    crate::automation::ecus::send_alt_combo(crate::automation::ecus::VK_H)?;
+    thread::sleep(Duration::from_millis(150)); // Phase #10: 250→150ms
+    timing::record_step("xml.open_window", "Menu.Alt+H", StepKind::Action,
+        t_alth.elapsed().as_millis(), true, "");
+
+    let t_m17 = Instant::now();
+    main_window.invoke_name(MENU_PARENT)?;
+    thread::sleep(Duration::from_millis(120)); // Phase #10: 300→120ms
+    timing::record_step("xml.open_window", "Menu.17", StepKind::Action,
+        t_m17.elapsed().as_millis(), true, "");
+
+    let t_cx = Instant::now();
+    main_window.invoke_name(MENU_ITEM_CX)?;
+    // Phase #10: 500ms sleep cứng → BỎ, attach_with_retry dưới đã poll 80ms
+    timing::record_step("xml.open_window", "Menu.2.CX", StepKind::Action,
+        t_cx.elapsed().as_millis(), true, "");
+
+    let t_attach = Instant::now();
     let form = attach_with_retry(WINDOW_TITLE, Duration::from_secs(8))?;
-    ui_log_info("[xml_export] Attach form 'Export, Import tờ khai' OK");
+    let attach_ms = t_attach.elapsed().as_millis();
+    timing::record_step("xml.open_window", "Form.ExportImport.attach", StepKind::Wait,
+        attach_ms, true, "");
+
+    let total_ms = t_total.elapsed().as_millis();
+    ui_log_info(format!(
+        "[xml_export] Attach form OK (attach {}ms, tổng {}ms)", attach_ms, total_ms));
+    timing::record_step("xml.open_window", "Form.ExportImport", StepKind::Full,
+        total_ms, true, "");
     Ok(form)
 }
 
@@ -410,7 +487,7 @@ fn attach_with_retry(title: &str, timeout: Duration) -> Result<Locator> {
             Ok(w) => return Ok(w),
             Err(e) => last = Some(e.to_string()),
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(80)); // Phase #10: 250→80ms
     }
     Err(anyhow!(
         "Không attach được window '{}' trong {}s (last: {:?})",
@@ -421,13 +498,18 @@ fn attach_with_retry(title: &str, timeout: Duration) -> Result<Locator> {
 }
 
 fn wait_for_window(title: &str, timeout: Duration) -> Result<()> {
+    let t0 = Instant::now();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if Locator::attach(title).is_ok() {
+            timing::record_step("xml.wait_window", title, StepKind::Wait,
+                t0.elapsed().as_millis(), true, "");
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(80)); // Phase #10: 150→80ms
     }
+    timing::record_step("xml.wait_window", title, StepKind::Wait,
+        t0.elapsed().as_millis(), false, "timeout");
     Err(anyhow!(
         "Timeout {}s chờ window '{}'",
         timeout.as_secs(),
@@ -437,21 +519,42 @@ fn wait_for_window(title: &str, timeout: Duration) -> Result<()> {
 
 /// Maximize form con (button 'Maximize' trong title bar — Name="Maximize")
 fn maximize_form(form: &Locator) -> Result<()> {
+    let t0 = Instant::now();
     if let Err(e) = form.invoke_name("Maximize") {
         ui_log(
             LogLevel::Warn,
             format!("[xml_export] Click Maximize fail (form có thể đã max): {}", e),
         );
     }
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(200)); // Phase #10: 250→200ms
+    timing::record_step("xml.maximize", "Form.Maximize", StepKind::Action,
+        t0.elapsed().as_millis(), true, "");
     Ok(())
 }
 
+/// Phase #10: Prewarm snapshot của form Export/Import — dummy find_by_name_exact
+/// để UIA scan toàn bộ descendants + build snapshot in-memory. Sau đó mọi find
+/// tiếp theo khớp qua snapshot (~0ms) thay vì mỗi lần 3-4s.
+///
+/// Giống `prewarm_form_snapshot` trong ecus.rs. Tránh 4s lag ở find_by_name_exact
+/// đầu tiên khi tick Row0 hoặc wait radio.
+fn prewarm_form_snapshot(form: &Locator) {
+    let t0 = Instant::now();
+    // Radio button "Tờ khai nhập" tồn tại ở cả 2 flow → dùng làm dummy find
+    let _ = form.find_by_name_exact("Tờ khai nhập");
+    let ms = t0.elapsed().as_millis();
+    timing::record_step("xml.prewarm", "Form.snapshot_build", StepKind::Wait,
+        ms, true, "dummy find 'Tờ khai nhập'");
+    ui_log_info(format!("[xml_export] Prewarm snapshot xong ({}ms)", ms));
+}
+
 fn click_radio(form: &Locator, name: &str) -> Result<()> {
-    // RadioButton có SelectionItemPattern + InvokePattern → invoke là đủ
+    let t0 = Instant::now();
     form.invoke_name(name)
         .map_err(|e| anyhow!("Click radio '{}' fail: {}", name, e))?;
-    thread::sleep(Duration::from_millis(150));
+    thread::sleep(Duration::from_millis(100)); // Phase #10: 150→100ms
+    timing::record_step("xml.radio", name, StepKind::Action,
+        t0.elapsed().as_millis(), true, "");
     Ok(())
 }
 
@@ -462,28 +565,44 @@ fn click_radio(form: &Locator, name: &str) -> Result<()> {
 /// "SetWindowsHookEx() succeeded but hooked target is not responding" sau ~60s.
 /// Cùng pattern đã dùng cho "Ghi", "Chọn tập tin..." trong ecus.rs.
 fn click_button(form: &Locator, name: &str) -> Result<()> {
+    let t_find = Instant::now();
     let el = form.find_by_name_exact(name)
         .map_err(|e| anyhow!("Click button '{}' find fail: {}", name, e))?;
+    let find_ms = t_find.elapsed().as_millis();
     let r = get_rect(&el)
         .map_err(|e| anyhow!("Click button '{}' get_rect fail: {}", name, e))?;
     let cx = r.x + r.w / 2;
     let cy = r.y + r.h / 2;
-    ui_log_info(format!("[xml_export] Mouse click button '{}' tại ({},{})", name, cx, cy));
+    let t_act = Instant::now();
     mouse_click_abs(cx, cy);
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(200)); // Phase #10: 250→200ms
+    let act_ms = t_act.elapsed().as_millis();
+    ui_log_info(format!(
+        "[xml_export] Mouse click '{}' ({},{}) | find {}ms, action {}ms",
+        name, cx, cy, find_ms, act_ms));
+    timing::record_step("xml.click_button", name, StepKind::Find, find_ms, true, "");
+    timing::record_step("xml.click_button", name, StepKind::Action, act_ms, true, "");
     Ok(())
 }
 
 fn click_button_window(window: &Locator, name: &str) -> Result<()> {
+    let t_find = Instant::now();
     let el = window.find_by_name_exact(name)
         .map_err(|e| anyhow!("Click button '{}' trong window find fail: {}", name, e))?;
+    let find_ms = t_find.elapsed().as_millis();
     let r = get_rect(&el)
         .map_err(|e| anyhow!("Click button '{}' trong window get_rect fail: {}", name, e))?;
     let cx = r.x + r.w / 2;
     let cy = r.y + r.h / 2;
-    ui_log_info(format!("[xml_export] Mouse click button '{}' trong window tại ({},{})", name, cx, cy));
+    let t_act = Instant::now();
     mouse_click_abs(cx, cy);
-    thread::sleep(Duration::from_millis(250));
+    thread::sleep(Duration::from_millis(200)); // Phase #10: 250→200ms
+    let act_ms = t_act.elapsed().as_millis();
+    ui_log_info(format!(
+        "[xml_export] Mouse click '{}' (window) ({},{}) | find {}ms, action {}ms",
+        name, cx, cy, find_ms, act_ms));
+    timing::record_step("xml.click_button_window", name, StepKind::Find, find_ms, true, "");
+    timing::record_step("xml.click_button_window", name, StepKind::Action, act_ms, true, "");
     Ok(())
 }
 
@@ -634,10 +753,13 @@ fn tick_rows_by_stt(
 /// - `Ok(false)` nếu không có scrollbar HOẶC đã ở đáy (thumb không di chuyển sau click)
 /// - `Err(_)`    nếu lỗi nghiêm trọng khi lấy UIA
 fn scroll_grid_page_down(form: &Locator) -> Result<bool> {
+    let t0 = Instant::now();
     // 1. Lấy thumb rect BEFORE. Nếu không có thumb → grid fit viewport, không cần scroll.
     let thumb_before_opt = find_vertical_thumb_rect(form);
     if thumb_before_opt.is_none() {
         ui_log_info("[xml_export] Không tìm thấy thumb scrollbar — grid vừa khung".to_string());
+        timing::record_step("xml.scroll", "Page down", StepKind::Full,
+            t0.elapsed().as_millis(), true, "no_thumb");
         return Ok(false);
     }
     let thumb_before = thumb_before_opt.unwrap();
@@ -645,6 +767,9 @@ fn scroll_grid_page_down(form: &Locator) -> Result<bool> {
     // 2. Invoke "Page down" button.
     if let Err(e) = form.invoke_name("Page down") {
         ui_log_info(format!("[xml_export] Không invoke 'Page down': {} — coi như không có scroll", e));
+        timing::record_step("xml.scroll", "Page down", StepKind::Full,
+            t0.elapsed().as_millis(), false,
+            &format!("invoke_fail: {}", e));
         return Ok(false);
     }
 
@@ -654,21 +779,28 @@ fn scroll_grid_page_down(form: &Locator) -> Result<bool> {
     // 4. Lấy thumb rect AFTER
     let thumb_after = match find_vertical_thumb_rect(form) {
         Some(r) => r,
-        None => return Ok(false),
+        None => {
+            timing::record_step("xml.scroll", "Page down", StepKind::Full,
+                t0.elapsed().as_millis(), false, "thumb_disappeared");
+            return Ok(false);
+        }
     };
 
     // 5. So sánh top position — nếu không đổi → đã ở đáy
     let moved = thumb_after.y != thumb_before.y;
+    let ms = t0.elapsed().as_millis();
     if moved {
         ui_log_info(format!(
-            "[xml_export] Scroll OK: thumb y {} → {}",
-            thumb_before.y, thumb_after.y
-        ));
+            "[xml_export] Scroll OK: thumb y {} → {} ({}ms)",
+            thumb_before.y, thumb_after.y, ms));
+        timing::record_step("xml.scroll", "Page down", StepKind::Full, ms, true,
+            &format!("y={}→{}", thumb_before.y, thumb_after.y));
     } else {
         ui_log_info(format!(
-            "[xml_export] Thumb không di chuyển (y={}) — coi như đáy",
-            thumb_before.y
-        ));
+            "[xml_export] Thumb không di chuyển (y={}) — coi như đáy ({}ms)",
+            thumb_before.y, ms));
+        timing::record_step("xml.scroll", "Page down", StepKind::Full, ms, true,
+            &format!("at_bottom y={}", thumb_before.y));
     }
     Ok(moved)
 }
