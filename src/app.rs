@@ -2164,6 +2164,17 @@ impl ToKhaiApp {
                     // download, KHÔNG trigger ECUS). Khi user bấm "Tạo tờ khai" sau đó,
                     // file đã có sẵn → chạy nhanh.
                     if let Ok(need_dl) = self.db.invoices_needing_download() {
+                        // Chỉ prefetch khi AI model ĐÃ trả data (has_ai_data=true). Khi AI chưa
+                        // xong thì xlsx/tờ khai chưa tồn tại → tải sớm chỉ tổ WARN "chưa có xlsx"
+                        // + tải thừa. Bỏ qua invoice mà sync hiện tại báo has_ai_data=false; khi
+                        // AI xong, sync kế tiếp (has_ai_data=true) sẽ tải.
+                        let not_ready: std::collections::HashSet<&str> = list.iter()
+                            .filter(|r| !r.has_ai_data)
+                            .map(|r| r.invoice_no.as_str())
+                            .collect();
+                        let need_dl: Vec<(i64, String)> = need_dl.into_iter()
+                            .filter(|(_, no)| !not_ready.contains(no.as_str()))
+                            .collect();
                         if !need_dl.is_empty() {
                             let dl_ids: Vec<i64> = need_dl.iter().map(|(id, _)| *id).collect();
                             self.push_log(LogLevel::Info, format!(

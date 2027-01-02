@@ -129,27 +129,53 @@ pub fn spawn_ws_listener(base_url: String, tx: Sender<WsEvent>) {
         .ok();
 }
 
+/// Chu kỳ heartbeat: cứ HEARTBEAT_SECS không có traffic thì tự gửi 1 Ping để GIỮ KẾT NỐI.
+/// Backend (Spring/Tomcat) đóng session idle (CloseStatus 1006) khi không có frame nào →
+/// trước đây tool reconnect liên tục lúc UI để idle. Client tự ping (frame từ client) reset
+/// idle-timer phía server → kết nối sống, không còn connect/disconnect lặp.
+const HEARTBEAT_SECS: u64 = 10;
+
 fn connect_and_listen(ws_url: &str, tx: &Sender<WsEvent>) -> Result<(), tungstenite::Error> {
     let (mut socket, _resp) = tungstenite::connect(ws_url)?;
     tracing::info!("WS connected: {}", ws_url);
 
+    // Đặt read-timeout lên TCP stream bên dưới → socket.read() tự "thức dậy" mỗi
+    // HEARTBEAT_SECS (trả Io WouldBlock/TimedOut) để vòng lặp gửi Ping, thay vì block vô hạn.
+    let to = Duration::from_secs(HEARTBEAT_SECS);
+    match socket.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Plain(s) => { let _ = s.set_read_timeout(Some(to)); }
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => { let _ = s.sock.set_read_timeout(Some(to)); }
+        _ => {}
+    }
+
+    let mut last_ping = std::time::Instant::now();
     loop {
-        let msg = socket.read()?;
-        match msg {
-            tungstenite::Message::Text(txt) => {
+        match socket.read() {
+            Ok(tungstenite::Message::Text(txt)) => {
                 if let Ok(ev) = serde_json::from_str::<WsEvent>(&txt) {
                     if tx.send(ev).is_err() {
                         return Ok(()); // receiver dropped → exit
                     }
                 }
             }
-            tungstenite::Message::Close(_) => {
+            Ok(tungstenite::Message::Close(_)) => {
                 return Ok(());
             }
-            tungstenite::Message::Ping(data) => {
+            Ok(tungstenite::Message::Ping(data)) => {
                 let _ = socket.send(tungstenite::Message::Pong(data));
             }
-            _ => {}
+            Ok(_) => {}
+            // read-timeout (idle) → không phải lỗi: gửi heartbeat Ping rồi tiếp tục.
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if last_ping.elapsed() >= to {
+                    socket.send(tungstenite::Message::Ping(Vec::new()))?; // fail → reconnect
+                    last_ping = std::time::Instant::now();
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
 }
